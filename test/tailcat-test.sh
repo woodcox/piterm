@@ -523,6 +523,16 @@ check "repaired binary"          '[[ $("$H/.local/bin/tailcat" --version) == v0.
 check "executable again"         '[[ -x "$H/.local/bin/tailcat" ]]'
 check "no staged file left"      '[[ -z "$(ls "$H/.local/bin"/tailcat.new.* 2>/dev/null)" ]]'
 
+echo "=== T12c: managed path is a directory -> refused, nothing moved into it ==="
+H="$(fresh t12c)"
+mkdir -p "$H/.local/bin/tailcat"
+run "$H" FAKE_LATEST=0.8.0 FAKE_ARTIFACT_VERSION=0.8.0
+check "exit zero"                '[[ $RC -eq 0 ]]'
+check "says why"                 'grep -q "is a directory; remove it to install tailcat" <<<"$OUT"'
+check "no download"              '! grep -q "releases/download" "$LOG"'
+check "still a directory"        '[[ -d "$H/.local/bin/tailcat" ]]'
+check "nothing moved inside it"  '[[ -z "$(ls -A "$H/.local/bin/tailcat")" ]]'
+
 echo "=== T13: release lookup fails + install present -> left alone ==="
 H="$(fresh t13 0.7.0)"
 run "$H" FAKE_LATEST="" FAKE_ARTIFACT_VERSION=0.8.0
