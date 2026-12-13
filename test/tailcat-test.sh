@@ -501,6 +501,20 @@ check "no prompt"          '! grep -q "^confirm" "$LOG" 2>/dev/null'
 check "downloads 0.8.0"    'grep -q "releases/download/v0.8.0/tailcat_0.8.0_linux_arm64.tar.gz" "$LOG"'
 check "binary reports 0.8.0" '[[ $("$H/.local/bin/tailcat" --version) == v0.8.0 ]]'
 
+echo "=== T12b: managed copy fails its probe -> repaired without gum or a tty ==="
+H="$(fresh t12b 0.7.0)"
+chmod 644 "$H/.local/bin/tailcat"
+mv "$BIN/gum" "$BIN/gum.off"
+run_no_tty "$H" FAKE_LATEST=0.8.0 FAKE_ARTIFACT_VERSION=0.8.0
+mv "$BIN/gum.off" "$BIN/gum"
+check "exit zero"                '[[ $RC -eq 0 ]]'
+check "announces the repair"     'grep -q "Repairing tailcat at" <<<"$OUT"'
+check "does not ask"             '! grep -q "^confirm" "$LOG" 2>/dev/null'
+check "downloads 0.8.0"          'grep -q "releases/download/v0.8.0/tailcat_0.8.0_linux_arm64.tar.gz" "$LOG"'
+check "repaired binary"          '[[ $("$H/.local/bin/tailcat" --version) == v0.8.0 ]]'
+check "executable again"         '[[ -x "$H/.local/bin/tailcat" ]]'
+check "no staged file left"      '[[ -z "$(ls "$H/.local/bin"/tailcat.new.* 2>/dev/null)" ]]'
+
 echo "=== T13: release lookup fails + install present -> left alone ==="
 H="$(fresh t13 0.7.0)"
 run "$H" FAKE_LATEST="" FAKE_ARTIFACT_VERSION=0.8.0
@@ -522,11 +536,13 @@ echo "=== T15: policy helper ==="
 policy() (
   set -uo pipefail
   source "$SOURCE_FILE"
-  _tailcat_action "$1" "$2"
+  _tailcat_action "$1" "$2" "${3:-}"
 )
 check "skip when both unknown"    '[[ $(policy "" "") == skip ]]'
 check "skip when latest unknown"  '[[ $(policy "0.8.0" "") == skip ]]'
 check "install when absent"       '[[ $(policy "" "0.8.0") == install ]]'
+check "install when absent, flag clear" '[[ $(policy "" "0.8.0" "") == install ]]'
+check "repair when managed but unprobed" '[[ $(policy "" "0.8.0" 1) == repair ]]'
 check "skip when current"         '[[ $(policy "0.8.0" "0.8.0") == skip ]]'
 check "update when older"         '[[ $(policy "0.7.0" "0.8.0") == update ]]'
 check "skip when installed ahead" '[[ $(policy "0.9.0" "0.8.0") == skip ]]'

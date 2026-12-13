@@ -111,7 +111,13 @@ github_latest_tag() {
     # Parse the tag from the captured body. An error body has no tag_name, so
     # a failed parse (or an empty one) is the refusal that the old `{`/`[`
     # scalar check used to provide.
-    tag="$(printf '%s\n' "$body" | grep -m1 -Po '"tag_name": *"\K[^"]+')" || return 1
+    #
+    # The body goes in through a here-string, not `printf | grep -m1`: grep
+    # exits as soon as it has the match, so on a response larger than the pipe
+    # buffer (a release with long notes and a big asset list) the still-writing
+    # printf takes SIGPIPE and, under `pipefail`, fails the assignment even
+    # though the tag was found.
+    tag="$(grep -m1 -Po '"tag_name": *"\K[^"]+' <<<"$body")" || return 1
   fi
 
   # jq renders a missing `.tag_name` as `null` (or nothing), e.g. when the
