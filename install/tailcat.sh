@@ -48,17 +48,28 @@ _tailcat_installed_version() {
 
 # Policy, kept separate so the test suite can exercise it without a network,
 # an upstream release or a real install.
-#   _tailcat_action <installed> <latest>  -> skip | install | update
+#   _tailcat_action <installed> <latest> [managed]  -> skip | install | repair | update
+#
+# <installed> is empty both when nothing is managed and when the managed copy
+# fails its probe, so [managed] says a file is there anyway. That case is a
+# repair, not an install: the policy above is that a managed copy failing its
+# probe gets fixed, and asking the install question again (or skipping when
+# there is no gum or no tty) would leave it broken forever.
 _tailcat_action() {
   local installed="$1"
   local latest="$2"
+  local managed="${3:-}"
 
   if [ -z "$latest" ]; then
     # Nothing to pin to. An existing install is left alone, and with nothing
     # installed the caller reports the resolution error it already saw.
     echo "skip"
   elif [ -z "$installed" ]; then
-    echo "install"
+    if [ -n "$managed" ]; then
+      echo "repair"
+    else
+      echo "install"
+    fi
   elif [ "$installed" = "$latest" ]; then
     echo "skip"
   elif [ "$(printf '%s\n%s\n' "$installed" "$latest" | sort -V | tail -n 1)" = "$installed" ]; then
@@ -73,7 +84,7 @@ _tailcat_action() {
 install_optional_tailcat() {
   section "Optional tailcat..."
 
-  local arch asset base checksums tmpdir installed latest action foreign staged
+  local arch asset base checksums tmpdir installed latest action foreign staged managed
 
   # detect_arch exits inside the command substitution for an unsupported
   # machine. Catch that so an optional tool cannot take the installer with it.
@@ -91,6 +102,14 @@ install_optional_tailcat() {
 
   installed="$(_tailcat_installed_version || true)"
 
+  # An empty probe is ambiguous: nothing is installed, or the managed copy is
+  # there but broken. Remember which, so the policy can tell a repair from a
+  # first install.
+  managed=""
+  if [ -e "$TAILCAT_BIN" ]; then
+    managed=1
+  fi
+
   # A tailcat from a .deb or another installer is not ours to replace. Only
   # defer when there is no managed copy: ours wins over a foreign one, and a
   # managed copy that fails its probe should be repaired rather than ceded.
@@ -101,7 +120,7 @@ install_optional_tailcat() {
     fi
   fi
 
-  action="$(_tailcat_action "$installed" "$latest")"
+  action="$(_tailcat_action "$installed" "$latest" "$managed")"
 
   if [ -z "$latest" ]; then
     echo "Error: could not resolve the latest tailcat release (GitHub API unreachable or rate limited)" >&2
@@ -140,6 +159,13 @@ install_optional_tailcat() {
       ;;
     update)
       echo "Updating tailcat ${installed} -> ${latest}..."
+      ;;
+    repair)
+      # The managed copy is there but did not answer --version: a lost
+      # executable bit, a truncated download, a foreign file at our path. No
+      # prompt - the user already chose shippi's tailcat, and a piped install
+      # has no tty to answer one.
+      echo "Repairing tailcat at ${TAILCAT_BIN} (version probe failed); installing ${latest}..."
       ;;
   esac
 

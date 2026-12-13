@@ -33,7 +33,7 @@ awk '/^github_latest_tag\(\) \{/{f=1} f{print} f && /^\}$/{exit}' "$INSTALL_SH" 
 # The real coreutils the function invokes directly, plus sleep for the fakes'
 # simulated hangs. printf is a bash builtin, but it is listed so the fake PATH
 # carries every name the function calls.
-for tool in grep printf sleep timeout; do
+for tool in cat grep printf sleep timeout; do
   ln -s "$(command -v "$tool")" "$SYSTOOLS/$tool"
 done
 
@@ -73,7 +73,11 @@ printf 'curl %s\n' "$*" >>"${CURL_LOG:?}"
 if [ -n "${FAKE_CURL_SLEEP:-}" ]; then
   sleep "${FAKE_CURL_SLEEP}"
 fi
-printf '%s\n' "${FAKE_CURL_BODY:-}"
+if [ -n "${FAKE_CURL_BODY_FILE:-}" ]; then
+  cat "${FAKE_CURL_BODY_FILE}"
+else
+  printf '%s\n' "${FAKE_CURL_BODY:-}"
+fi
 exit "${FAKE_CURL_RC:-0}"
 FAKE
 
@@ -108,6 +112,10 @@ run_lookup() {
     CURL_LOG="$CURL_LOG" \
     "$@" \
     "$BASH_BIN" -c '
+      # install.sh runs with -euo pipefail, and github_latest_tag relies on it
+      # (the SIGPIPE case below is only visible with pipefail set).
+      set -u
+      set -o pipefail
       source "$1"
       github_latest_tag tailscale/tailcat
     ' _ "$FUNCS" \
@@ -173,6 +181,18 @@ echo "=== G10: gh prints an empty tag with exit zero -> non-zero, empty output =
 run_lookup FAKE_GH_AUTH=1 FAKE_GH_BODY='' FAKE_GH_RC=0
 check "non-zero"     '[[ $RC -ne 0 ]]'
 check "empty output" '[[ -z $OUT ]]'
+
+echo "=== G11: multi-line body bigger than a pipe buffer -> tag still returned (regression) ==="
+BIG="$SANDBOX/big-release.json"
+{
+  printf '{\n  "tag_name": "v0.8.0",\n  "body": "release notes",\n'
+  awk 'BEGIN { for (i = 0; i < 100000; i++) printf "  \"filler-%d\": \"value\",\n", i }'
+  printf '  "draft": false\n}\n'
+} >"$BIG"
+check "body exceeds 64 KiB" '[[ $(wc -c <"$BIG") -gt 200000 ]]'
+run_lookup FAKE_GH_AUTH=0 FAKE_CURL_BODY_FILE="$BIG"
+check "exit zero"       '[[ $RC -eq 0 ]]'
+check "returns the tag" '[[ $OUT == v0.8.0 ]]'
 
 echo
 echo "passed: $PASS  failed: $FAIL"
