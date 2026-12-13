@@ -106,6 +106,16 @@ install_optional_tailcat() {
   # An empty probe is ambiguous: nothing is installed, or the managed copy is
   # there but broken. Remember which, so the policy can tell a repair from a
   # first install.
+  #
+  # A directory at the managed path is refused outright. `mv -f staged
+  # $TAILCAT_BIN` moves the binary *into* a directory and exits zero, so the
+  # run would report a successful install while the path stayed unusable, and
+  # each later run would pile another binary inside it.
+  if [ -d "$TAILCAT_BIN" ]; then
+    echo "Error: $TAILCAT_BIN is a directory; remove it to install tailcat" >&2
+    return 0
+  fi
+
   managed=""
   if [ -e "$TAILCAT_BIN" ]; then
     managed=1
