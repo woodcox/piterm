@@ -3181,7 +3181,21 @@ test_audit_hints_show_where_to_edit() {
   [[ $body == *'config_hint /etc/ssh'* ]] || rc=1
   [[ $body == *'config_hint /etc/fail2ban'* ]] || rc=1
   [[ $body == *'config_hint /etc/sysctl.d'* ]] || rc=1
-  [[ $body == *'heading "filesystem & storage"'* ]] || rc=1
+  # The heading has been renamed once already ("filesystem & storage" ->
+  # "filesystem") and this assertion was left pointing at the old string, so
+  # the suite stayed red on main for weeks with nothing to explain it. The
+  # trailing text is not asserted because `declare -f` appends a `;`, so match
+  # the heading itself and say so when it breaks.
+  [[ $body == *'heading "filesystem"'* ]] || {
+    printf '        the filesystem section heading was renamed\n'
+    rc=1
+  }
+  # A heading proves nothing on its own: the storage report lives in its own
+  # function, so assert the audit still calls it.
+  [[ $body == *'audit_storage'* ]] || {
+    printf '        the audit no longer calls audit_storage\n'
+    rc=1
+  }
   [[ $body != *'disk space on the boot filesystem matters'* ]] || rc=1
   [[ $body == *'heading "apparmor"'* ]] || rc=1
   [[ $body != *'heading "apparmour"'* ]] || rc=1
