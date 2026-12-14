@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 #
-# Tests for github_latest_tag() in install.sh.
+# Tests for github_latest_tag() in install/helpers/github.sh.
 #
-# The function is extracted from install.sh and run in a sandbox whose PATH
-# holds only a fake `gh`/`curl` plus the real coreutils it calls (timeout,
-# grep, printf), so every case runs without a network or a GitHub account.
+# The function is extracted from install/helpers/github.sh and run in a sandbox
+# whose PATH holds only a fake `gh`/`curl` plus the real coreutils it calls
+# (timeout, grep, printf), so every case runs without a network or a GitHub
+# account.
 #
 # Run: ./test/github-latest-tag-test.sh
 
 set -uo pipefail
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-INSTALL_SH="$TEST_DIR/install.sh"
+HELPERS_SH="$TEST_DIR/install/helpers/github.sh"
 PASS=0
 FAIL=0
 
@@ -27,8 +28,8 @@ CURL_LOG="$SANDBOX/curl.log"
 mkdir -p "$BIN" "$SYSTOOLS"
 
 # Extract just the function, so the test runs the real code without sourcing
-# the whole installer (which would start executing it).
-awk '/^github_latest_tag\(\) \{/{f=1} f{print} f && /^\}$/{exit}' "$INSTALL_SH" >"$FUNCS"
+# the whole module (which would also pull in the three helpers).
+awk '/^github_latest_tag\(\) \{/{f=1} f{print} f && /^\}$/{exit}' "$HELPERS_SH" >"$FUNCS"
 
 # The real coreutils the function invokes directly, plus sleep for the fakes'
 # simulated hangs. printf is a bash builtin, but it is listed so the fake PATH
