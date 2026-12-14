@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 #
-# Tests for the shared GitHub-release helpers in install.sh:
+# Tests for the shared GitHub-release helpers in install/helpers/github.sh:
 #   _latest_release, _github_release_fetch, _install_local_bin.
 #
-# Each helper is extracted from install.sh and run in a sandbox whose PATH
-# holds only a fake `curl`/`install` plus the real coreutils they call, so the
-# cases run without a network or a real install.
+# Each helper is extracted from install/helpers/github.sh and run in a sandbox
+# whose PATH holds only a fake `curl`/`install` plus the real coreutils they
+# call, so the cases run without a network or a real install.
 #
 # Run: ./test/gh-release-test.sh
 
 set -uo pipefail
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-INSTALL_SH="$TEST_DIR/install.sh"
+HELPERS_SH="$TEST_DIR/install/helpers/github.sh"
 PASS=0
 FAIL=0
 
@@ -29,16 +29,17 @@ INSTALL_LOG="$SANDBOX/install.log"
 HOME_DIR="$SANDBOX/home"
 mkdir -p "$BIN" "$SYSTOOLS" "$HOME_DIR"
 
-# Extract just the three helpers, so the test runs the real code without
-# sourcing the whole installer (which would start executing it). Each is a
-# top-level function whose body has no closing brace at column zero, so the
-# same awk that github-latest-tag-test.sh uses works here.
+# Extract just the three helpers from the helper module. Sourcing the whole
+# file would also define github_latest_tag, clobbering the stub that keeps
+# these cases off the network. Each function is top-level with no closing
+# brace at column zero, so the same awk that github-latest-tag-test.sh uses
+# works here.
 for fn in _latest_release _github_release_fetch _install_local_bin; do
   awk -v fn="$fn" '
     index($0, fn "() {") == 1 { f = 1 }
     f { print }
     f && /^\}$/ { exit }
-  ' "$INSTALL_SH" >> "$HELPERS"
+  ' "$HELPERS_SH" >> "$HELPERS"
 done
 
 # The real coreutils the helpers invoke directly. `install` and `curl` are
