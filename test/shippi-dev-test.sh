@@ -143,6 +143,7 @@ run() {
 
   LOG="$LOGS/case-$RANDOM.log"
   : >"$LOG"
+  : >"$LOG.argv"
   OUT="$(cd / && env HOME="$home" PATH="$BIN:$SYSTOOLS" FAKE_LOG="$LOG" \
     "$BASH_BIN" "$SCRIPT_BIN_PATH" "$@" 2>&1)"
   RC=$?
@@ -156,6 +157,7 @@ run_in() {
 
   LOG="$LOGS/case-$RANDOM.log"
   : >"$LOG"
+  : >"$LOG.argv"
   OUT="$(cd "$dir" && env HOME="$home" PATH="$BIN:$SYSTOOLS" FAKE_LOG="$LOG" \
     "$BASH_BIN" "$SCRIPT_BIN_PATH" "$@" 2>&1)"
   RC=$?
@@ -168,6 +170,7 @@ run_no_tty() {
 
   LOG="$LOGS/case-$RANDOM.log"
   : >"$LOG"
+  : >"$LOG.argv"
   OUT="$(cd / && env HOME="$home" PATH="$BIN:$SYSTOOLS" FAKE_LOG="$LOG" \
     "$SETSID_BIN" --wait "$BASH_BIN" "$SCRIPT_BIN_PATH" "$@" </dev/null 2>&1)"
   RC=$?
@@ -320,6 +323,8 @@ P="$(new_project t11 devcontainer)"
 run "$H" "$P"
 check "baseline succeeds"          '[[ $RC -eq 0 ]]'
 LOG="$LOGS/case-$RANDOM.log"
+: >"$LOG"
+: >"$LOG.argv"
 OUT="$(cd / && env HOME="$H" PATH="$BIN:$SYSTOOLS" FAKE_LOG="$LOG" FAKE_UP_RESULT=1 \
   "$BASH_BIN" "$SCRIPT_BIN_PATH" "$P" 2>&1)"
 RC=$?
@@ -351,6 +356,8 @@ echo "=== T14: unreachable daemon -> names the likely cause ==="
 H="$(new_home t14)"
 P="$(new_project t14 devcontainer)"
 LOG="$LOGS/case-$RANDOM.log"
+: >"$LOG"
+: >"$LOG.argv"
 OUT="$(cd / && env HOME="$H" PATH="$BIN:$SYSTOOLS" FAKE_LOG="$LOG" FAKE_DOCKER_INFO=1 \
   "$BASH_BIN" "$SCRIPT_BIN_PATH" "$P" 2>&1)"
 RC=$?

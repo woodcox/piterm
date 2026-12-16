@@ -171,12 +171,19 @@ main() {
   cli="$(resolve_devcontainer)" ||
     die "the devcontainer CLI is not installed; run install.sh and accept 'Install Dev Container CLI (devcontainer)?'"
 
+  # Resolve the CLI to an absolute path before any cd: a relative PATH entry
+  # (e.g. tools/devcontainer) would stop resolving once we enter the project.
   # Put the CLI's own directory first for the Fresh process, and only that
   # one: prepending the Shippi prefix unconditionally would hand Fresh a
   # different binary than the one that just built the container whenever a
   # system-wide install won the PATH lookup above.
   case "$cli" in
-    */*) export PATH="${cli%/*}:$PATH" ;;
+    */*)
+      local cli_dir="${cli%/*}"
+      [ -n "$cli_dir" ] || cli_dir=/
+      cli="$(cd "$cli_dir" && pwd -P)/${cli##*/}"
+      export PATH="${cli%/*}:$PATH"
+      ;;
   esac
 
   local config="$dir/.devcontainer/devcontainer.json" attachable=1
