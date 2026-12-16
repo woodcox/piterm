@@ -161,7 +161,7 @@ main() {
   # Physical path: the workspace folder is recorded in the container labels
   # and matched on later runs, so a symlinked spelling would create a second
   # container for the same project.
-  dir="$(cd "$dir" && pwd -P)"
+  dir="$(CDPATH= cd -- "$dir" && pwd -P)"
 
   command -v docker >/dev/null 2>&1 || die "docker is not installed; run install.sh"
   docker info >/dev/null 2>&1 ||
@@ -181,7 +181,7 @@ main() {
     */*)
       local cli_dir="${cli%/*}"
       [ -n "$cli_dir" ] || cli_dir=/
-      cli="$(cd "$cli_dir" && pwd -P)/${cli##*/}"
+      cli="$(CDPATH= cd -- "$cli_dir" && pwd -P)/${cli##*/}"
       export PATH="${cli%/*}:$PATH"
       ;;
   esac
