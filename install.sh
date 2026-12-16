@@ -84,32 +84,6 @@ section() {
     printf '%s%s%s\n\n' "$DIM" "$rule" "$RESET"
 }
 
-# Fetch the latest release tag from the GitHub API.
-# Prefers the authenticated gh CLI so we don't burn the 60/hr anonymous rate
-# limit. Returns non-zero for every failure mode, because callers turn the
-# result straight into a download URL: a rate limit, an offline host or a
-# repo without releases would otherwise install a tarball named after the
-# error response.
-github_latest_tag() {
-  local repo="$1"
-  local url tag
-
-  url="https://api.github.com/repos/${repo}/releases/latest"
-
-  if command -v gh &>/dev/null && gh auth status &>/dev/null; then
-    tag="$(gh api -q '.tag_name' "$url" 2>/dev/null)" || return 1
-  else
-    tag="$(curl -fsSL -H 'Accept: application/vnd.github+json' "$url" 2>/dev/null \
-      | grep -Po '"tag_name": *"\K[^"]+' || true)"
-  fi
-
-  # gh echoes the raw response body on an HTTP error, so a plausible-looking
-  # but non-scalar result still has to be rejected.
-  [[ -n $tag && $tag != '{'* && $tag != '['* ]] || return 1
-
-  printf '%s\n' "$tag"
-}
-
 # Keep the git identity out of the file this installer owns.
 # When ~/.gitconfig does not exist, `git config --global` (which git-id runs)
 # writes into ~/.config/git/config instead, and the config copies below
@@ -178,7 +152,7 @@ finish() {
   echo "Cleaning up unused packages..."
   sudo apt autoremove --purge -y
 
-  echo "Now logout and back in for everything to take effect"
+  echo "Now reboot for everything to take effect"
 }
 
 configure_parallel_builds() {
@@ -239,10 +213,14 @@ run_installation() {
   section "Install optional tools..."
   install_optional_tuiboard
   install_optional_hunk
+  install_optional_tailcat
 
   # Setup Docker group with optional root level access
   install_docker
   configure_docker_access
+
+  # Expose Docker memory metrics on Raspberry Pi (edits /boot/firmware/cmdline.txt)
+  configure_memory_cgroup
 
   # OS-specific service enabling
   enable_services
@@ -271,6 +249,9 @@ trap 'rm -rf "$INSTALLER_DIR"' EXIT
 
 git clone --depth 1 "$REPO" "$INSTALLER_DIR"
 
+# Shared GitHub-release helpers used by the install modules below.
+source "$INSTALLER_DIR/install/helpers/github.sh"
+
 # OS detection and dispatch
 if [ -f /etc/debian_version ]; then
   source "$INSTALLER_DIR/install/debian.sh"
@@ -284,6 +265,7 @@ source "$INSTALLER_DIR/install/docker.sh"
 source "$INSTALLER_DIR/install/runtime.sh"
 source "$INSTALLER_DIR/install/config.sh"
 source "$INSTALLER_DIR/install/gh-binary.sh"
+source "$INSTALLER_DIR/install/tailcat.sh"
 source "$INSTALLER_DIR/install/ai-tools.sh"
 
 run_installation
