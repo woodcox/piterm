@@ -442,10 +442,11 @@ validate_destination() {
   anchor="$(nearest_existing "$DEST_ABS")"
   # vfat/exFAT cannot store symlinks, and a $HOME almost always contains some
   # (toolchain and config links). The home copy would fail only after hours, so
-  # refuse these before anything is written. Unknown filesystems are allowed.
+  # refuse these before anything is written. stat -f names vfat "msdos", so
+  # both spellings appear. Unknown filesystems are allowed.
   fstype="$(filesystem_type "$anchor")"
   case "$fstype" in
-    vfat|exfat)
+    vfat|msdos|exfat)
       err "refusing destination $DEST_ABS: filesystem $fstype cannot store symlinks"
       return 1
       ;;

@@ -297,6 +297,37 @@ test_same_filesystem_guard() {
   }
 }
 
+test_vfat_stat_fallback_is_refused() {
+  # Without findmnt, filesystem_type falls back to `stat -f -c %T`, and GNU
+  # coreutils reports a vfat filesystem as "msdos" rather than "vfat". The
+  # guard must refuse that spelling too, or a --dest on a vfat drive would be
+  # accepted and the home rsync would fail only after a partial copy.
+  local shim="$ROOT/nofindmnt" dest="$ROOT/vfatdest" out rc b
+  mkdir -p "$shim"
+  cat >"$shim/stat" <<'SHIM'
+#!/usr/bin/env bash
+printf 'msdos\n'
+SHIM
+  chmod +x "$shim/stat"
+  # The shim PATH omits findmnt entirely (so the stat fallback runs) but must
+  # still provide the tools validate_destination needs on the way to the guard.
+  for b in bash basename date realpath dirname; do
+    ln -s "$(command -v "$b")" "$shim/$b"
+  done
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$TEST_HOME" PATH="$shim" bash "$SCRIPT" \
+    --dest "$dest" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 2 ]] || {
+    printf '        a vfat destination without findmnt exited %s, expected 2:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ $out == *"cannot store symlinks"* ]] || {
+    printf '        the refusal did not mention symlinks:\n%s\n' "$out"
+    return 1
+  }
+}
+
 test_refuses_unsafe_destinations() {
   local out rc
 
@@ -1376,6 +1407,7 @@ t 'no --dest without a tty exits 2, writes nothing' test_no_dest_without_tty_wri
 printf '\ndestination safety\n'
 t 'same-filesystem destination needs --allow-unmounted' test_same_filesystem_guard
 t 'refuses /, $HOME and its ancestors'               test_refuses_unsafe_destinations
+t 'refuses a vfat destination without findmnt (stat msdos)' test_vfat_stat_fallback_is_refused
 
 printf '\nbackup contents\n'
 t 'happy path produces a complete snapshot'         test_happy_path
