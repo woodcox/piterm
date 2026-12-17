@@ -1267,11 +1267,18 @@ prune_snapshots() {
 
 set_latest() {
   local hostdir="$1" name="$2"
+  # A regular entry at the latest path is user-owned data, not the backup's
+  # pointer: it must be preserved, and the caller needs to know it was not
+  # repointed, so return 1 rather than pretending the publish happened.
   if [[ -e "$hostdir/latest" && ! -L "$hostdir/latest" ]]; then
     warn "$hostdir/latest exists and is not a symlink; leaving it alone"
-    return 0
+    return 1
   fi
-  ln -sfn -- "$name" "$hostdir/latest" || warn "could not update $hostdir/latest"
+  ln -sfn -- "$name" "$hostdir/latest" || {
+    warn "could not update $hostdir/latest"
+    return 1
+  }
+  return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -1587,23 +1594,34 @@ run_backup() {
     fi
   fi
 
-  # Prune only after a clean run. A partial snapshot may be the only complete
-  # copy of something on this drive, so deleting older snapshots next to it
-  # would turn one failed component into data loss.
-  if (( failed == 0 )); then
-    prune_snapshots "$KEEP" "$HOST_DIR"
-  elif (( KEEP > 0 )); then
-    warn "not pruning old snapshots because this run had failures"
-  fi
-
   say "snapshot: $SNAP_DIR"
 
   # latest must not point at a snapshot with a FAILED component: the restore
   # runbook tells users never to restore from one, so a half-good snapshot must
-  # not become the default. Only a clean run repoints it.
+  # not become the default. Only a clean run repoints it. It is repointed
+  # before pruning so that pruning never removes the snapshot latest points at,
+  # and a latest path that cannot be repointed (a user-owned regular entry we
+  # must not overwrite, or a failed link) is reported as not published.
+  local published=0
   if (( failed == 0 )); then
-    set_latest "$HOST_DIR" "$SNAP_NAME"
-    say "latest:   $HOST_DIR/latest -> $SNAP_NAME"
+    if set_latest "$HOST_DIR" "$SNAP_NAME"; then
+      say "latest:   $HOST_DIR/latest -> $SNAP_NAME"
+      published=1
+    fi
+  fi
+
+  # Prune only after a clean run that published latest first. A partial
+  # snapshot may be the only complete copy of something on this drive, so
+  # deleting older snapshots next to a failure would turn one failed component
+  # into data loss; a clean run whose latest could not be repointed keeps its
+  # old snapshots too, because pruning could remove the snapshot latest still
+  # names.
+  if (( failed == 0 && published == 1 )); then
+    prune_snapshots "$KEEP" "$HOST_DIR"
+  elif (( failed == 0 && KEEP > 0 )); then
+    warn "not pruning old snapshots because latest was not published"
+  elif (( KEEP > 0 )); then
+    warn "not pruning old snapshots because this run had failures"
   fi
 
   if (( failed )); then

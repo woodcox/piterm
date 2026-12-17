@@ -1499,6 +1499,90 @@ test_failed_run_does_not_update_latest() {
   }
 }
 
+test_prune_never_removes_latest_target() {
+  # With --prune 1 the run must repoint latest before pruning, so latest never
+  # dangles at a pruned snapshot: two snapshots, then a --prune 1 run that
+  # deletes the first, leaving latest naming the surviving snapshot.
+  local d="$ROOT/latestprune" out rc h first target
+  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)" || {
+    printf '        first backup failed:\n%s\n' "$out"
+    return 1
+  }
+  h="$(dirname "$(snapshot_of "$d")")"
+  first="$(readlink "$h/latest")"
+
+  sleep 1
+  out="$(run_backup --dest "$d" --allow-unmounted --yes --prune 1 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        --prune run exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+
+  target="$(readlink "$h/latest")"
+  [[ $target != "$first" ]] || {
+    printf '        latest still points at the first snapshot after --prune 1\n'
+    return 1
+  }
+  [[ -L "$h/latest" && -e "$h/latest" ]] || {
+    printf '        latest does not point at an existing snapshot (target %s)\n' "$target"
+    return 1
+  }
+  [[ -d "$h/$target" && -f "$h/$target/.shippi-snapshot" ]] || {
+    printf '        latest target %s is not a snapshot directory\n' "$target"
+    return 1
+  }
+}
+
+test_user_file_at_latest_is_preserved_and_not_published() {
+  # A regular (non-symlink) entry at the latest path is user data, not the
+  # backup's pointer. The run must leave it in place, skip pruning that could
+  # remove snapshots a restore would still use, and not report latest as
+  # published.
+  local d="$ROOT/latestfile" out rc h count
+  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)" || {
+    printf '        first backup failed:\n%s\n' "$out"
+    return 1
+  }
+  h="$(dirname "$(snapshot_of "$d")")"
+  rm -f -- "$h/latest"
+  printf 'user data\n' >"$h/latest"
+
+  sleep 1
+  out="$(run_backup --dest "$d" --allow-unmounted --yes --prune 1 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        run with a user file at latest exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+
+  [[ -f "$h/latest" && ! -L "$h/latest" ]] || {
+    printf '        the user file at latest was overwritten or replaced\n'
+    return 1
+  }
+  [[ $(cat "$h/latest") == "user data" ]] || {
+    printf '        the user file content changed\n'
+    return 1
+  }
+  [[ $out != *"latest:   "* ]] || {
+    printf '        the run reported latest as published:\n%s\n' "$out"
+    return 1
+  }
+  [[ $out == *"not a symlink"* ]] || {
+    printf '        the run did not report preserving the user entry:\n%s\n' "$out"
+    return 1
+  }
+  [[ $out == *"not pruning"* ]] || {
+    printf '        the run did not say it skipped pruning:\n%s\n' "$out"
+    return 1
+  }
+  # Pruning must be skipped so both snapshots survive (the old one a restore
+  # could still use, and the new one just created).
+  count="$(find "$d" -name .shippi-snapshot -printf '%h\n' | wc -l | tr -d ' ')"
+  [[ $count -eq 2 ]] || {
+    printf '        expected 2 snapshots (prune skipped), found %s\n' "$count"
+    return 1
+  }
+}
+
 test_incomplete_snapshot_is_not_a_link_dest_source() {
   local d="$ROOT/linkdest" out rc s1 s2 i1 i2
   out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)" || {
@@ -2039,6 +2123,8 @@ t 'a shallow repo is flagged, not recorded as ok'     test_shallow_repo_bundle_i
 t 'a containerd-store archive is accepted'            test_containerd_store_archive_is_accepted
 t '--with-volumes streams archives client-side'       test_with_volumes_streams_archives_client_side
 t 'a failed run does not repoint latest'              test_failed_run_does_not_update_latest
+t '--prune 1 never removes the snapshot latest points at' test_prune_never_removes_latest_target
+t 'a user file at latest is preserved, not published'  test_user_file_at_latest_is_preserved_and_not_published
 t 'an incomplete snapshot is not a link-dest source'  test_incomplete_snapshot_is_not_a_link_dest_source
 t 'a failed system probe is reported'              test_system_probe_failure_is_reported
 t 'a failed os-release copy fails the system probe' test_os_release_copy_failure_marks_system_failed
