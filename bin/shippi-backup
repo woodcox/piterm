@@ -1537,10 +1537,19 @@ run_backup() {
     exit 2
   }
 
+  # The target marker is published by rename, not redirect. $BACKUP_ROOT is
+  # shared (unlike the 0700 snapshot dir), so another local user could plant a
+  # `.shippi-backup-target` symlink; `>` would follow it and truncate whatever
+  # it points at. Writing to a file this run alone owns and then `mv -T` (which
+  # replaces the entry itself, never a symlink at the destination) keeps the
+  # marker from clobbering a victim. A failed rename leaves only the copy in
+  # WORK_TMP, which the EXIT trap removes.
   {
     printf 'hostname: %s\n' "$HOST_DISPLAY"
     printf 'created: %s\n' "$STARTED"
-  } >"$BACKUP_ROOT/.shippi-backup-target" 2>/dev/null || warn "could not write the target marker"
+  } >"$WORK_TMP/target-marker" 2>/dev/null &&
+    mv -T -- "$WORK_TMP/target-marker" "$BACKUP_ROOT/.shippi-backup-target" 2>/dev/null \
+    || warn "could not write the target marker"
 
   say "$TOOL $VERSION -> $SNAP_DIR"
 

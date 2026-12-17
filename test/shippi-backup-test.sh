@@ -1776,6 +1776,39 @@ test_scratch_directory_is_created_and_removed() {
   }
 }
 
+test_target_marker_does_not_follow_symlink() {
+  # A shared destination may already hold a `.shippi-backup-target` symlink
+  # planted by another local user. Writing the marker with a plain `>` redirect
+  # would follow that symlink and truncate whatever it points at. The marker
+  # must be published by rename so the symlink entry is replaced, not
+  # dereferenced: the victim keeps its bytes and the marker is a regular file.
+  local d="$ROOT/markerdest" victim="$ROOT/marker-victim" out rc marker
+  mkdir -p "$d/shippi-backup"
+  printf 'precious\n' >"$victim"
+  ln -s "$victim" "$d/shippi-backup/.shippi-backup-target"
+
+  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        backup exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+
+  [[ $(cat "$victim") == "precious" ]] || {
+    printf '        the victim file was clobbered: %s\n' "$(cat "$victim")"
+    return 1
+  }
+
+  marker="$d/shippi-backup/.shippi-backup-target"
+  [[ -f $marker && ! -L $marker ]] || {
+    printf '        the marker is not a regular file\n'
+    return 1
+  }
+  grep -q '^hostname: ' "$marker" || {
+    printf '        the marker does not record the hostname\n'
+    return 1
+  }
+}
+
 test_digest_only_image_ref_is_skipped() {
   local d="$ROOT/digestdest" out rc s archive
   printf 'fakeimage:latest\n' >"$FAKE_BIN/tags"
@@ -2017,6 +2050,7 @@ t 'an overflowing --prune is rejected'             test_prune_overflow_is_reject
 printf '\nbackup safety\n'
 t 'snapshot directories are mode 0700'               test_snapshot_directory_is_private
 t 'scratch directory is created and removed'          test_scratch_directory_is_created_and_removed
+t 'the target marker does not follow a symlink'        test_target_marker_does_not_follow_symlink
 t 'a digest-only image ref is skipped'               test_digest_only_image_ref_is_skipped
 t 'an inherited GIT_DIR does not change the repo'    test_inherited_git_dir_does_not_redirect_bundles
 t '--yes without --dest exits 2 without prompting'   test_yes_without_dest_does_not_prompt
