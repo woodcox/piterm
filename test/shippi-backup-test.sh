@@ -1274,6 +1274,44 @@ SHIM
   }
 }
 
+test_prune_overflow_is_rejected() {
+  # Bash arithmetic is signed 64-bit, so a --prune value past 9223372036854775807
+  # wraps instead of erroring (2^64+1 comes back as 1) and would prune the wrong
+  # snapshots. Both a 20-digit value and a 19-digit value past the signed maximum
+  # must be refused before anything is written, while the exact maximum stays
+  # representable and is accepted.
+  local d="$ROOT/overflowdest" out rc
+  out="$(run_backup --dest "$d" --allow-unmounted --yes --prune 18446744073709551617 2>&1)"; rc=$?
+  [[ $rc -eq 2 ]] || {
+    printf '        --prune 2^64+1 exited %s, expected 2:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ $out == *"too large"* ]] || {
+    printf '        the refusal did not name the oversized value:\n%s\n' "$out"
+    return 1
+  }
+  [[ ! -e $d ]] || {
+    printf '        an oversized --prune wrote the destination\n'
+    return 1
+  }
+
+  out="$(run_backup --dest "$d" --allow-unmounted --yes --prune 9223372036854775808 2>&1)"; rc=$?
+  [[ $rc -eq 2 ]] || {
+    printf '        --prune 2^63 exited %s, expected 2:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ ! -e $d ]] || {
+    printf '        --prune 2^63 wrote the destination\n'
+    return 1
+  }
+
+  out="$(run_backup --dest "$d" --allow-unmounted --yes --dry-run --prune 9223372036854775807 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        --prune 2^63-1 exited %s, expected 0:\n%s\n' "$rc" "$out"
+    return 1
+  }
+}
+
 # ---------------------------------------------------------------------------
 
 test_snapshot_directory_is_private() {
@@ -1440,6 +1478,7 @@ t 'a failed system probe is reported'              test_system_probe_failure_is_
 t '--verify accepts a relative path'               test_verify_accepts_a_relative_path
 t 'sourcing the script is safe'                    test_sourcing_helpers_is_safe
 t 'the archive check survives a long listing'      test_archive_check_survives_a_long_listing
+t 'an overflowing --prune is rejected'             test_prune_overflow_is_rejected
 
 printf '\nbackup safety\n'
 t 'snapshot directories are mode 0700'               test_snapshot_directory_is_private

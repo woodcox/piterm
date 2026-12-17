@@ -238,6 +238,17 @@ parse_args() {
     usage >&2
     exit 2
   }
+  # Bash arithmetic is signed 64-bit, so a value past 9223372036854775807
+  # wraps instead of erroring: --prune 18446744073709551617 (2^64+1) comes
+  # back as 1 and the prune loop would delete the wrong snapshots. Reject it
+  # before any conversion. KEEP is digit-only here, so a same-length string
+  # compare agrees with a numeric one, and a longer string is always larger.
+  if [[ ${#KEEP} -gt 19 ]] ||
+     [[ ${#KEEP} -eq 19 && $KEEP > 9223372036854775807 ]]; then
+    err "--prune/SHIPPI_BACKUP_KEEP is too large"
+    usage >&2
+    exit 2
+  fi
   KEEP=$((10#$KEEP))
 }
 
