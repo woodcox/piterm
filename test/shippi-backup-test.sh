@@ -710,6 +710,68 @@ snapshot_of() {
   find "$1/shippi-backup" -name .shippi-snapshot -printf '%h\n' 2>/dev/null | sort | tail -n 1
 }
 
+test_concurrent_run_cannot_prune_an_active_snapshot() {
+  # Two overlapping runs would race: the later run could finish first and
+  # --prune the earlier run's still-in-progress snapshot (its ownership marker
+  # is on disk before its data). The host lock must make the second run fail
+  # without pruning, and the next run must proceed once the lock is released.
+  local d="$ROOT/lockdest" out rc snap1 hostdir lockfile lockfd
+  if ! command -v flock >/dev/null 2>&1; then
+    printf '        skip: flock(1) is not available to hold the lock\n'
+    return 0
+  fi
+
+  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        first backup exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  snap1="$(snapshot_of "$d")"
+  hostdir="$(dirname "$snap1")"
+  lockfile="$hostdir/.lock"
+
+  # Simulate an earlier run that is still active by holding the host lock.
+  exec {lockfd}>"$lockfile"
+  flock -n "$lockfd" || {
+    printf '        could not hold the host lock\n'
+    return 1
+  }
+
+  # A second run with --prune 1 must fail (lock held) and must not delete the
+  # active snapshot.
+  out="$(run_backup --dest "$d" --allow-unmounted --yes --prune 1 2>&1)"; rc=$?
+  [[ $rc -ne 0 ]] || {
+    printf '        the second run succeeded while the lock was held\n'
+    return 1
+  }
+  [[ $out == *"already running"* ]] || {
+    printf '        the second run did not report the lock:\n%s\n' "$out"
+    return 1
+  }
+  [[ -d $snap1 ]] || {
+    printf '        the active snapshot was pruned by the blocked run\n'
+    return 1
+  }
+  [[ $(find "$hostdir" -name .shippi-snapshot -printf '%h\n' | wc -l | tr -d ' ') -eq 1 ]] || {
+    printf '        the blocked run still created a snapshot\n'
+    return 1
+  }
+
+  # Release the lock; the next run must proceed and prune the older snapshot.
+  flock -u "$lockfd"
+  exec {lockfd}>&-
+  sleep 1
+  out="$(run_backup --dest "$d" --allow-unmounted --yes --prune 1 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        the run after release exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ ! -e $snap1 ]] || {
+    printf '        the released run did not prune the older snapshot\n'
+    return 1
+  }
+}
+
 test_bundle_paths_preserve_structure() {
   local d="$ROOT/structure-dest" out rc s
   out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)"; rc=$?
@@ -1895,6 +1957,7 @@ t 'a failed run does not prune older snapshots'    test_failed_run_does_not_prun
 
 printf '\nreview regressions\n'
 t 'bundle paths keep the repo structure'           test_bundle_paths_preserve_structure
+t 'a concurrent run cannot prune an active snapshot' test_concurrent_run_cannot_prune_an_active_snapshot
 t 'a glob-character destination is excluded'       test_dest_with_glob_chars_is_excluded
 t 'a literal-backslash destination is excluded'    test_dest_with_literal_backslash_is_excluded
 t 'a destination ending in a newline is refused'   test_destination_with_newline_is_refused

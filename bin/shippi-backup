@@ -62,6 +62,8 @@ HOST_DIR=""
 SNAP_NAME=""
 SNAP_DIR=""
 PREV_SNAPSHOT=""
+LOCK_FD=""
+LOCK_DIR=""
 HOME_FILE_COUNT="unknown"
 HOME_BYTES="unknown"
 
@@ -138,6 +140,7 @@ err() {
 }
 
 cleanup() {
+  release_lock
   if [[ -n ${WORK_TMP:-} && -d ${WORK_TMP:-} ]]; then
     rm -rf -- "$WORK_TMP"
   fi
@@ -1332,6 +1335,93 @@ verify_snapshot() {
 }
 
 # ---------------------------------------------------------------------------
+# Host lock and reuse source
+# ---------------------------------------------------------------------------
+
+# Choose the newest finished snapshot as the reuse source (home --link-dest and
+# docker archive hardlinks). Reuse must only ever come from a snapshot that
+# actually finished: a FAILED or interrupted run lacks .shippi-complete, and its
+# home/ or archives may be partial, so skip to the newest snapshot that carries
+# the marker.
+select_prev_snapshot() {
+  local d
+  PREV_SNAPSHOT=""
+  if [[ -d $HOST_DIR ]]; then
+    while IFS= read -r d; do
+      [[ -n $d ]] || continue
+      if [[ -f "$d/.shippi-complete" ]]; then
+        PREV_SNAPSHOT="$d"
+        break
+      fi
+    done < <(list_snapshots_desc "$HOST_DIR")
+  fi
+}
+
+# Serialize runs that target the same host directory. Without this, a run that
+# starts while an earlier run is still copying could --prune that earlier
+# snapshot: the ownership marker is written before the data, so the earlier run
+# looks like a finished (just older) snapshot and the delete re-checks only the
+# marker. Hold the lock from before the previous snapshot is chosen and the new
+# snapshot directory is created, through publication and pruning; the EXIT trap
+# releases it when the run finishes.
+acquire_lock() {
+  local lockfile="$1"
+  # flock releases automatically when this process exits, so a killed run cannot
+  # leave the host directory locked. It ships with util-linux; where it is
+  # missing, fall back to an atomic mkdir lock with PID-based stale takeover.
+  if command -v flock >/dev/null 2>&1; then
+    # exec {var}> keeps the descriptor close-on-exec, so rsync/git/docker never
+    # inherit it, and it never collides with a small fd those tools reuse.
+    exec {LOCK_FD}>"$lockfile" || return 1
+    if ! flock -n "$LOCK_FD"; then
+      err "another backup is already running for this host ($lockfile is locked)"
+      exec {LOCK_FD}>&-
+      LOCK_FD=""
+      return 1
+    fi
+    return 0
+  fi
+  _acquire_mkdir_lock "${lockfile}.d"
+}
+
+_acquire_mkdir_lock() {
+  local lockdir="$1" pid
+  if mkdir -- "$lockdir" 2>/dev/null; then
+    LOCK_DIR="$lockdir"
+    printf '%s\n' "$$" >"$lockdir/pid" 2>/dev/null || true
+    return 0
+  fi
+  # Held. Only a dead holder may be taken over: a same-host, same-user PID that
+  # no longer exists means the previous run crashed (mkdir locks do not release
+  # on exit). PID reuse is the residual race here; the flock path has none.
+  pid="$(cat "$lockdir/pid" 2>/dev/null)" || pid=""
+  if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+    err "another backup is already running for this host ($lockdir is locked)"
+    return 1
+  fi
+  rm -rf -- "$lockdir"
+  if ! mkdir -- "$lockdir" 2>/dev/null; then
+    err "another backup is already running for this host ($lockdir is locked)"
+    return 1
+  fi
+  LOCK_DIR="$lockdir"
+  printf '%s\n' "$$" >"$lockdir/pid" 2>/dev/null || true
+  return 0
+}
+
+release_lock() {
+  if [[ -n ${LOCK_FD:-} ]]; then
+    flock -u "$LOCK_FD" 2>/dev/null || true
+    exec {LOCK_FD}>&-
+    LOCK_FD=""
+  fi
+  if [[ -n ${LOCK_DIR:-} ]]; then
+    rm -rf -- "$LOCK_DIR" 2>/dev/null || true
+    LOCK_DIR=""
+  fi
+}
+
+# ---------------------------------------------------------------------------
 # Backup run
 # ---------------------------------------------------------------------------
 
@@ -1355,7 +1445,7 @@ print_plan() {
 }
 
 run_backup() {
-  local ts host_raw d backup_root_real host_dir_real
+  local ts host_raw backup_root_real host_dir_real
 
   BACKUP_ROOT="$DEST_ABS/shippi-backup"
   host_raw="$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || printf 'unknown-host')"
@@ -1396,25 +1486,24 @@ run_backup() {
   SNAP_NAME="${LABEL:+$LABEL-}$ts"
   SNAP_DIR="$HOST_DIR/$SNAP_NAME"
 
-  PREV_SNAPSHOT=""
-  if [[ -d $HOST_DIR ]]; then
-    # Reuse (home --link-dest and docker archive hardlinks) must only ever come
-    # from a snapshot that actually finished. A FAILED or interrupted run lacks
-    # .shippi-complete, and its home/ or archives may be partial, so skip to
-    # the newest snapshot that carries the marker.
-    while IFS= read -r d; do
-      [[ -n $d ]] || continue
-      if [[ -f "$d/.shippi-complete" ]]; then
-        PREV_SNAPSHOT="$d"
-        break
-      fi
-    done < <(list_snapshots_desc "$HOST_DIR")
-  fi
-
   if (( DRY_RUN )); then
+    select_prev_snapshot
     print_plan
     return 0
   fi
+
+  # Serialize runs against the same host directory before choosing a previous
+  # snapshot or creating a new one. A snapshot's ownership marker is written
+  # before its data, so an overlapping run that finished first would otherwise
+  # --prune this run's half-finished snapshot (it sorts behind the newer one),
+  # and this run could then never write its completion marker.
+  if ! mkdir -p -- "$HOST_DIR" 2>/dev/null; then
+    err "could not create $HOST_DIR"
+    exit 2
+  fi
+  acquire_lock "$HOST_DIR/.lock" || exit 2
+
+  select_prev_snapshot
 
   # Fail before writing anything if this exact snapshot name is taken. Never
   # overwrite a backup.
@@ -1423,10 +1512,6 @@ run_backup() {
     exit 2
   fi
 
-  if ! mkdir -p -- "$HOST_DIR" 2>/dev/null; then
-    err "could not create $HOST_DIR"
-    exit 2
-  fi
   # A snapshot can hold a private repo bundle or a 0600 home file; without an
   # explicit mode the umask (often 022) would make those world-readable on a
   # drive other users can traverse. Leave the caller's umask alone.
