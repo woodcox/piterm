@@ -424,10 +424,27 @@ validate_destination() {
     return 1
   }
 
+  # A newline (or carriage return) cannot be part of a path we write safely.
+  # Command substitution strips every *trailing* newline from realpath's output,
+  # so a destination ending in one would be validated as one directory and then
+  # written as another; an *embedded* newline would split the path across the
+  # snapshot listing. Reject the raw argument here, where the trailing
+  # delimiter is still present in the variable.
+  if [[ $dest == *$'\n'* || $dest == *$'\r'* ]]; then
+    err "refusing destination: path contains a newline or carriage return"
+    return 1
+  fi
+
   DEST_ABS="$(realpath -m -- "$dest")" || {
     err "could not resolve destination: $dest"
     return 1
   }
+  # realpath -m preserves an *embedded* newline, so a symlinked component can
+  # inject one that was not present in the argument checked above.
+  if [[ $DEST_ABS == *$'\n'* || $DEST_ABS == *$'\r'* ]]; then
+    err "refusing destination $DEST_ABS: path contains a newline or carriage return"
+    return 1
+  fi
   HOME_ABS="$(realpath -m -- "$HOME")" || {
     err "could not resolve \$HOME: $HOME"
     return 1

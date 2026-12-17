@@ -807,6 +807,32 @@ test_dest_with_literal_backslash_is_excluded() {
   }
 }
 
+test_destination_with_newline_is_refused() {
+  # A destination whose basename ends in a newline: command substitution strips
+  # the trailing newline, so without a guard the script would validate one
+  # directory (name minus the newline) and write there. It must refuse before
+  # writing anything, leaving neither the newline path nor its stripped form.
+  local d="$ROOT/nl-dest"$'\n'
+  local out rc
+  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)"; rc=$?
+  [[ $rc -eq 2 ]] || {
+    printf '        a destination ending in a newline exited %s, expected 2:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ $out == *"newline"* ]] || {
+    printf '        the refusal did not mention the newline:\n%s\n' "$out"
+    return 1
+  }
+  [[ ! -e "$d" ]] || {
+    printf '        the newline destination was written\n'
+    return 1
+  }
+  [[ ! -e "$ROOT/nl-dest" ]] || {
+    printf '        the newline-stripped destination was written\n'
+    return 1
+  }
+}
+
 test_tag_set_change_forces_resave() {
   local d="$ROOT/tagdest" out rc s1 s2 before after
   printf 'fakeimage:latest\n' >"$FAKE_BIN/tags"
@@ -1492,6 +1518,7 @@ printf '\nreview regressions\n'
 t 'bundle paths keep the repo structure'           test_bundle_paths_preserve_structure
 t 'a glob-character destination is excluded'       test_dest_with_glob_chars_is_excluded
 t 'a literal-backslash destination is excluded'    test_dest_with_literal_backslash_is_excluded
+t 'a destination ending in a newline is refused'   test_destination_with_newline_is_refused
 t 'a changed tag set re-saves the archive'         test_tag_set_change_forces_resave
 t 'an interrupted snapshot is not reused'          test_interrupted_snapshot_is_not_reused
 t 'an archive without the recorded id is rejected' test_archive_without_recorded_id_is_rejected
