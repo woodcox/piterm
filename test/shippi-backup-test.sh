@@ -1009,6 +1009,56 @@ SHIM
   }
 }
 
+test_archive_with_corrupt_gzip_crc_is_rejected() {
+  # A gzip stream whose tar bytes are intact but whose trailing CRC is wrong
+  # still lists cleanly: gzip only reports the CRC mismatch at end-of-stream,
+  # after it has already written the whole listing for tar, so the listing
+  # pipeline's `set +o pipefail` cannot see it. The validation must run an
+  # explicit full-stream gzip integrity check first, or the corrupt archive is
+  # published as if it were good.
+  local crcbin="$ROOT/crcbin" d="$ROOT/crcdest" out rc s
+  mkdir -p "$crcbin"
+  cat >"$crcbin/gzip" <<'SHIM'
+#!/usr/bin/env bash
+set -u
+# Intercept the script's `gzip -1` compression: produce a valid stream, then
+# zero the trailing CRC so `gzip -t` fails while the tar bytes stay complete.
+if [[ ${1:-} == -1 ]]; then
+  tmp="$(mktemp)"
+  /bin/gzip -1 >"$tmp" || exit $?
+  size="$(stat -c %s "$tmp")"
+  printf '\000\000\000\000' | dd of="$tmp" bs=1 seek=$((size - 8)) conv=notrunc 2>/dev/null
+  cat "$tmp"
+  rm -f -- "$tmp"
+  exit 0
+fi
+exec /bin/gzip "$@"
+SHIM
+  chmod +x "$crcbin/gzip"
+
+  printf 'fakeimage:latest\n' >"$FAKE_BIN/tags"
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$TEST_HOME" PATH="$crcbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 1 ]] || {
+    printf '        a corrupt-CRC archive exited %s, expected 1:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s="$(snapshot_of "$d")"
+  grep -q '^  docker: FAILED: ' "$s/MANIFEST.txt" || {
+    printf '        MANIFEST does not report the docker failure\n'
+    return 1
+  }
+  [[ -z "$(find "$s/docker/images" -name '*.tar.gz' -print -quit 2>/dev/null)" ]] || {
+    printf '        a corrupt-CRC archive was kept\n'
+    return 1
+  }
+  [[ -z "$(find "$d" -name '*.partial' -print -quit 2>/dev/null)" ]] || {
+    printf '        a .partial file was left behind\n'
+    return 1
+  }
+}
+
 test_tag_moved_between_listing_and_save_is_rejected() {
   local badbin="$ROOT/movedbin" d="$ROOT/moveddest" out rc s
   mkdir -p "$badbin"
@@ -1565,6 +1615,7 @@ t 'a changed tag set re-saves the archive'         test_tag_set_change_forces_re
 t 'an interrupted snapshot is not reused'          test_interrupted_snapshot_is_not_reused
 t 'a corrupted archive is re-saved, not hardlinked' test_corrupted_archive_is_not_reused
 t 'an archive without the recorded id is rejected' test_archive_without_recorded_id_is_rejected
+t 'an archive with a corrupt gzip CRC is rejected' test_archive_with_corrupt_gzip_crc_is_rejected
 t 'a tag moved between listing and save is rejected' test_tag_moved_between_listing_and_save_is_rejected
 t 'a failed archive rename fails the component'      test_failed_archive_rename_marks_component_failed
 t '--verify covers hidden-directory bundles'          test_verify_includes_hidden_directory_bundles

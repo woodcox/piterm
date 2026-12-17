@@ -817,8 +817,14 @@ docker_component() {
       #
       # The listing goes to a file, not down a pipe into `grep -q`: grep exits
       # at the first match, the writers take SIGPIPE, and `set -o pipefail`
-      # would then report a perfectly good archive as bad.
-      if ( set +o pipefail; gzip -dc -- "$partial" 2>/dev/null | tar -t ) >"$listing_file" 2>/dev/null &&
+      # would then report a perfectly good archive as bad. That same
+      # `set +o pipefail` also discards gzip's own exit status, and gzip only
+      # reports a CRC mismatch at end-of-stream, after it has already written a
+      # complete listing for tar to read. Check gzip integrity as a separate
+      # full-stream pass first, so a corrupt-but-still-listable archive is
+      # rejected rather than published.
+      if gzip -t -- "$partial" 2>/dev/null &&
+        ( set +o pipefail; gzip -dc -- "$partial" 2>/dev/null | tar -t ) >"$listing_file" 2>/dev/null &&
         grep -qF -- "${id#sha256:}" "$listing_file" &&
         _archive_tags_share_one_image "$partial" "${tags[@]}"; then
         # A rename can still fail (read-only filesystem, full disk) after the
