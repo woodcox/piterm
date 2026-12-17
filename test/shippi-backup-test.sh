@@ -1745,6 +1745,37 @@ test_snapshot_directory_is_private() {
   }
 }
 
+test_scratch_directory_is_created_and_removed() {
+  # WORK_TMP must be a directory the run itself creates with mktemp, never a
+  # predictable path a crashed earlier run left behind that the EXIT trap would
+  # then adopt and rm -rf. A completed run leaves no scratch directory under the
+  # backup root, and a pre-existing directory there survives untouched.
+  local d="$ROOT/scratchdest"
+  local sentinel="$d/shippi-backup/.tmp.sentinel"
+  local out rc leftovers
+  mkdir -p "$sentinel"
+  printf 'keep me\n' >"$sentinel/keep.txt"
+
+  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        backup exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ -n "$(snapshot_of "$d")" ]] || {
+    printf '        no snapshot was produced\n'
+    return 1
+  }
+  [[ -f "$sentinel/keep.txt" ]] || {
+    printf '        a pre-existing directory under the backup root was removed\n'
+    return 1
+  }
+  leftovers="$(find "$d/shippi-backup" -mindepth 1 -maxdepth 1 -name '.tmp.*' -type d ! -name '.tmp.sentinel' -print 2>/dev/null)"
+  [[ -z $leftovers ]] || {
+    printf '        a scratch directory was left behind: %s\n' "$leftovers"
+    return 1
+  }
+}
+
 test_digest_only_image_ref_is_skipped() {
   local d="$ROOT/digestdest" out rc s archive
   printf 'fakeimage:latest\n' >"$FAKE_BIN/tags"
@@ -1985,6 +2016,7 @@ t 'an overflowing --prune is rejected'             test_prune_overflow_is_reject
 
 printf '\nbackup safety\n'
 t 'snapshot directories are mode 0700'               test_snapshot_directory_is_private
+t 'scratch directory is created and removed'          test_scratch_directory_is_created_and_removed
 t 'a digest-only image ref is skipped'               test_digest_only_image_ref_is_skipped
 t 'an inherited GIT_DIR does not change the repo'    test_inherited_git_dir_does_not_redirect_bundles
 t '--yes without --dest exits 2 without prompting'   test_yes_without_dest_does_not_prompt

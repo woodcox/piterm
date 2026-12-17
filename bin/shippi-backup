@@ -1527,11 +1527,15 @@ run_backup() {
     exit 2
   }
 
-  WORK_TMP="$BACKUP_ROOT/.tmp.$$"
-  if ! mkdir -p -- "$WORK_TMP" 2>/dev/null; then
-    err "could not create $WORK_TMP"
+  # The scratch directory must be created, not adopted: a predictable
+  # "$BACKUP_ROOT/.tmp.$$" that a crashed earlier run left behind would be
+  # reused (mkdir -p succeeds on an existing directory) and then rm -rf'd by the
+  # EXIT trap. mktemp -d either makes a fresh directory this run alone owns or
+  # fails, so WORK_TMP is only ever a directory we created.
+  WORK_TMP="$(mktemp -d "${BACKUP_ROOT}/.tmp.XXXXXX" 2>/dev/null)" || {
+    err "could not create a scratch directory under $BACKUP_ROOT"
     exit 2
-  fi
+  }
 
   {
     printf 'hostname: %s\n' "$HOST_DISPLAY"
