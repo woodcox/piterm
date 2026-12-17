@@ -38,6 +38,16 @@ TEST_HOME="$ROOT/home"
 FAKE_BIN="$ROOT/fakebin"
 DEST="$ROOT/dest"
 
+# A throwaway HOME alone does not isolate git: inherited config variables take
+# precedence over it. Export scratch config paths once so fixture commands and
+# every script-under-test subprocess (including the GIT_DIR decoy) are covered.
+GIT_CONFIG_GLOBAL="$ROOT/gitconfig"
+GIT_CONFIG_SYSTEM=/dev/null
+XDG_CONFIG_HOME="$ROOT/xdg-config"
+export GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM XDG_CONFIG_HOME
+mkdir -p "$XDG_CONFIG_HOME"
+: >"$GIT_CONFIG_GLOBAL"
+
 cleanup() {
   rm -rf -- "$ROOT"
 }
@@ -421,6 +431,51 @@ test_happy_path() {
   grep -q "restore:" "$snap/MANIFEST.txt" || return 1
 }
 
+test_checksum_enumeration_failure_prevents_completion() {
+  local findbin="$ROOT/checksumfindfail" d="$ROOT/checksumfindfaildest"
+  local real_find out rc s
+  real_find="$(command -v find)" || return 1
+  mkdir -p "$findbin"
+  cat >"$findbin/find" <<'SHIM'
+#!/usr/bin/env bash
+set -u
+# Fail only when the checksum walk reaches the existing system directory.
+# Other find calls, including repository discovery, keep working.
+for a in "$@"; do
+  case "$a" in
+    "$CHECKSUM_FAIL_ROOT"/*/*/system)
+      printf 'injected checksum enumeration failure\n' >&2
+      exit 1
+      ;;
+  esac
+done
+exec "$REAL_FIND" "$@"
+SHIM
+  chmod +x "$findbin/find"
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$TEST_HOME" PATH="$findbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    REAL_FIND="$real_find" CHECKSUM_FAIL_ROOT="$d/shippi-backup" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 1 ]] || {
+    printf '        a checksum enumeration failure exited %s, expected 1:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ $out == *"could not enumerate artifacts"* ]] || {
+    printf '        the enumeration failure was not reported:\n%s\n' "$out"
+    return 1
+  }
+  s="$(snapshot_of "$d")"
+  [[ -n $s && ! -e "$s/CHECKSUMS.sha256" ]] || {
+    printf '        a partial artifact list was published as CHECKSUMS.sha256\n'
+    return 1
+  }
+  [[ ! -e "$s/.shippi-complete" ]] || {
+    printf '        a checksum enumeration failure still completed the snapshot\n'
+    return 1
+  }
+}
+
 test_excludes_caches_but_keeps_data() {
   local snap
   snap="$(newest_snapshot)" || return 1
@@ -702,6 +757,63 @@ test_failed_run_does_not_prune() {
   }
 }
 
+test_prune_counts_only_completed_snapshots() {
+  local d="$ROOT/prunecomplete" failbin="$ROOT/prunecomplete-fail"
+  local out rc first failed newest count
+  mkdir -p "$failbin"
+  printf '#!/usr/bin/env bash\n[[ ${1:-} == info ]] && exit 1\nexit 0\n' >"$failbin/docker"
+  chmod +x "$failbin/docker"
+
+  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        first clean run exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  first="$(snapshot_of "$d")"
+  [[ -f "$first/.shippi-complete" ]] || return 1
+
+  sleep 1
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$TEST_HOME" PATH="$failbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 1 ]] || {
+    printf '        failed run exited %s, expected 1:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  failed="$(snapshot_of "$d")"
+  [[ $failed != "$first" && ! -e "$failed/.shippi-complete" ]] || {
+    printf '        the failed run did not leave a distinct incomplete snapshot\n'
+    return 1
+  }
+
+  # The pruning run adds a complete snapshot, so keep=2 is the smallest count
+  # where the incomplete snapshot can steal the older complete snapshot's slot.
+  sleep 1
+  out="$(run_backup --dest "$d" --allow-unmounted --yes --prune 2 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        --prune 2 run exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  newest="$(snapshot_of "$d")"
+  [[ -d $first && -f "$first/.shippi-complete" ]] || {
+    printf '        an incomplete snapshot displaced a completed retention slot\n'
+    return 1
+  }
+  [[ ! -e $failed ]] || {
+    printf '        the incomplete snapshot was not pruned\n'
+    return 1
+  }
+  [[ -d $newest && -f "$newest/.shippi-complete" ]] || {
+    printf '        the newest completed snapshot was not retained\n'
+    return 1
+  }
+  count="$(find "$d" -name .shippi-complete -printf '%h\n' | wc -l | tr -d ' ')"
+  [[ $count -eq 2 ]] || {
+    printf '        expected 2 completed snapshots after --prune 2, found %s\n' "$count"
+    return 1
+  }
+}
+
 # ---------------------------------------------------------------------------
 # Regressions for the CodeRabbit review and the two-axis review
 # ---------------------------------------------------------------------------
@@ -816,8 +928,14 @@ test_dest_with_glob_chars_is_excluded() {
   # and nesting that backup inside the shared fixture would balloon every
   # later snapshot.
   local gh="$ROOT/globhome" out rc s
-  mkdir -p "$gh/work"
+  mkdir -p "$gh/work" "$gh/backup1"
   printf 'data\n' >"$gh/work/file.txt"
+  test_git -C "$gh/backup1" init -q
+  test_git -C "$gh/backup1" config user.email test@example.com
+  test_git -C "$gh/backup1" config user.name Test
+  printf 'sibling\n' >"$gh/backup1/file.txt"
+  test_git -C "$gh/backup1" add file.txt
+  test_git -C "$gh/backup1" commit -qm 'initial'
 
   out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
     HOME="$gh" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
@@ -827,14 +945,15 @@ test_dest_with_glob_chars_is_excluded() {
     return 1
   }
   s="$(snapshot_of "$gh/backup[1]")"
-  # The escape is what stops rsync from treating [1] as a character class and
-  # copying the destination into its own source tree.
-  [[ ! -e "$s/home/backup[1]" && ! -e "$s/home/backup1" ]] || {
+  # Escaping stops rsync from treating [1] as a character class and copying the
+  # destination into its own source tree. find -path needs the same escaping:
+  # unescaped, its prune would also hide the literal backup1 sibling's repo.
+  [[ ! -e "$s/home/backup[1]" ]] || {
     printf '        the destination was copied into the snapshot\n'
     return 1
   }
-  [[ ! -e "$gh/backup1" ]] || {
-    printf '        the exclusion created or matched backup1\n'
+  [[ -f "$s/home/backup1/file.txt" && -s "$s/repos/backup1.bundle" ]] || {
+    printf '        the bracketed prune excluded the literal backup1 sibling\n'
     return 1
   }
   [[ -f "$s/home/work/file.txt" ]] || {
@@ -848,8 +967,14 @@ test_dest_with_literal_backslash_is_excluded() {
   # literally. Doubling the backslash in the exclude rule would stop it matching
   # and let the destination be copied into its own source tree.
   local gh="$ROOT/backslashhome" out rc s
-  mkdir -p "$gh/work"
+  mkdir -p "$gh/work" "$gh/backupb"
   printf 'data\n' >"$gh/work/file.txt"
+  test_git -C "$gh/backupb" init -q
+  test_git -C "$gh/backupb" config user.email test@example.com
+  test_git -C "$gh/backupb" config user.name Test
+  printf 'sibling\n' >"$gh/backupb/file.txt"
+  test_git -C "$gh/backupb" add file.txt
+  test_git -C "$gh/backupb" commit -qm 'initial'
 
   out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
     HOME="$gh" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
@@ -861,6 +986,12 @@ test_dest_with_literal_backslash_is_excluded() {
   s="$(snapshot_of "$gh/backup\b")"
   [[ ! -e "$s/home/backup\b" ]] || {
     printf '        the destination was copied into the snapshot\n'
+    return 1
+  }
+  # find -path is different: its backslash is always an escape, so the literal
+  # destination needs a doubled backslash or the prune also hides backupb.
+  [[ -f "$s/home/backupb/file.txt" && -s "$s/repos/backupb.bundle" ]] || {
+    printf '        the backslash prune excluded the literal backupb sibling\n'
     return 1
   }
   [[ -f "$s/home/work/file.txt" ]] || {
@@ -1361,6 +1492,7 @@ test_with_volumes_streams_archives_client_side() {
   cat >"$volbin/docker" <<'SHIM'
 #!/usr/bin/env bash
 set -u
+here="$(dirname "$0")"
 case "${1:-}" in
   info) printf 'Server Version: fake\n'; exit 0 ;;
   image)
@@ -1369,10 +1501,19 @@ case "${1:-}" in
     ;;
   volume)
     if [[ ${2:-} == ls && " $* " == *" -q "* ]]; then
-      printf 'goodvol\nbadvol\ncorruptvol\n'
+      printf 'goodvol\nbadvol\ncorruptvol\nrecreatedvol\n'
       exit 0
     fi
     if [[ ${2:-} == inspect ]]; then
+      if [[ " $* " == *" --format "* ]]; then
+        vol="${@: -1}"
+        if [[ $vol == recreatedvol && -f $here/recreated ]]; then
+          printf '2026-12-17T01:00:00Z\n'
+        else
+          printf '2026-12-17T00:00:00Z\n'
+        fi
+        exit 0
+      fi
       printf '[]\n'
       exit 0
     fi
@@ -1389,7 +1530,10 @@ case "${1:-}" in
       esac
     done
     case "$vol" in
-      goodvol)
+      goodvol|recreatedvol)
+        # Simulate an authorized operator replacing recreatedvol while its
+        # export is running: the post-export CreatedAt must no longer match.
+        [[ $vol != recreatedvol ]] || : >"$here/recreated"
         tmp="$(mktemp -d)"
         printf 'volume payload\n' >"$tmp/payload.txt"
         tar -cz -C "$tmp" . 2>/dev/null
@@ -1451,6 +1595,10 @@ SHIM
     printf '        a corrupt volume export was published\n'
     return 1
   }
+  [[ ! -e "$s/docker/volumes/recreatedvol.tar.gz" ]] || {
+    printf '        a volume recreated during export was published\n'
+    return 1
+  }
   [[ -z "$(find "$d" -name '*.partial' -print -quit 2>/dev/null)" ]] || {
     printf '        a .partial file was left behind\n'
     return 1
@@ -1468,6 +1616,10 @@ SHIM
   }
   grep -q 'corruptvol: export failed' "$s/MANIFEST.txt" || {
     printf '        MANIFEST does not warn about the corrupt volume\n'
+    return 1
+  }
+  grep -q 'recreatedvol: export failed' "$s/MANIFEST.txt" || {
+    printf '        MANIFEST does not warn about the recreated volume\n'
     return 1
   }
 }
@@ -1504,6 +1656,7 @@ test_prune_never_removes_latest_target() {
   # dangles at a pruned snapshot: two snapshots, then a --prune 1 run that
   # deletes the first, leaving latest naming the surviving snapshot.
   local d="$ROOT/latestprune" out rc h first target
+  local rmbin="$ROOT/latestprune-bin" real_rm prune_log prune_target
   out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)" || {
     printf '        first backup failed:\n%s\n' "$out"
     return 1
@@ -1511,16 +1664,62 @@ test_prune_never_removes_latest_target() {
   h="$(dirname "$(snapshot_of "$d")")"
   first="$(readlink "$h/latest")"
 
+  # Final-state checks alone also pass if prune deletes the old latest target
+  # and repoints the link afterwards. Observe the link in the deletion window,
+  # only for snapshot directories under this test's host directory.
+  real_rm="$(command -v rm)" || return 1
+  prune_log="$ROOT/latestprune-target"
+  mkdir -p "$rmbin"
+  cat >"$rmbin/rm" <<'SHIM'
+#!/usr/bin/env bash
+set -u
+for a in "$@"; do
+  case "$a" in
+    "$PRUNE_HOST_DIR"/*)
+      [[ -f "$a/.shippi-snapshot" ]] || continue
+      target="$(readlink "$PRUNE_HOST_DIR/latest" 2>/dev/null)" || exit 1
+      printf '%s\n' "$target" >"$PRUNE_LOG" || exit 1
+      [[ "$target" != "${a##*/}" &&
+         -d "$PRUNE_HOST_DIR/$target" &&
+         -f "$PRUNE_HOST_DIR/$target/.shippi-snapshot" ]] || exit 1
+      ;;
+  esac
+done
+exec "$REAL_RM" "$@"
+SHIM
+  chmod +x "$rmbin/rm"
+
   sleep 1
-  out="$(run_backup --dest "$d" --allow-unmounted --yes --prune 1 2>&1)"; rc=$?
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$TEST_HOME" PATH="$rmbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    REAL_RM="$real_rm" PRUNE_HOST_DIR="$h" PRUNE_LOG="$prune_log" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes --prune 1 </dev/null 2>&1)"; rc=$?
   [[ $rc -eq 0 ]] || {
     printf '        --prune run exited %s:\n%s\n' "$rc" "$out"
     return 1
   }
 
+  [[ -f "$prune_log" ]] || {
+    printf '        latest was missing or invalid when prune removed a snapshot:\n%s\n' "$out"
+    return 1
+  }
+  prune_target="$(cat "$prune_log")"
+  [[ "$prune_target" != "$first" ]] || {
+    printf '        latest still pointed at the first snapshot when it was pruned\n'
+    return 1
+  }
+  [[ ! -e "$h/$first" ]] || {
+    printf '        the first snapshot was not pruned\n'
+    return 1
+  }
+
   target="$(readlink "$h/latest")"
-  [[ $target != "$first" ]] || {
+  [[ "$target" != "$first" ]] || {
     printf '        latest still points at the first snapshot after --prune 1\n'
+    return 1
+  }
+  [[ "$prune_target" == "$target" ]] || {
+    printf '        latest changed after pruning instead of before it\n'
     return 1
   }
   [[ -L "$h/latest" && -e "$h/latest" ]] || {
@@ -1579,6 +1778,43 @@ test_user_file_at_latest_is_preserved_and_not_published() {
   count="$(find "$d" -name .shippi-snapshot -printf '%h\n' | wc -l | tr -d ' ')"
   [[ $count -eq 2 ]] || {
     printf '        expected 2 snapshots (prune skipped), found %s\n' "$count"
+    return 1
+  }
+}
+
+test_failed_latest_update_exits_1() {
+  local lnbin="$ROOT/latestlnfail" d="$ROOT/latestlnfaildest"
+  local real_ln out rc s h
+  real_ln="$(command -v ln)" || return 1
+  mkdir -p "$lnbin"
+  cat >"$lnbin/ln" <<'SHIM'
+#!/usr/bin/env bash
+# Only the latest symlink update fails; hardlink reuse keeps the real ln.
+[[ ${1:-} == -sfn ]] && exit 1
+exec "$REAL_LN" "$@"
+SHIM
+  chmod +x "$lnbin/ln"
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$TEST_HOME" PATH="$lnbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    REAL_LN="$real_ln" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 1 ]] || {
+    printf '        a failed latest link update exited %s, expected 1:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ $out == *"could not update"* ]] || {
+    printf '        the failed latest link update was not reported:\n%s\n' "$out"
+    return 1
+  }
+  s="$(snapshot_of "$d")"
+  h="$(dirname "$s")"
+  [[ -f "$s/.shippi-complete" ]] || {
+    printf '        the completed snapshot was invalidated by the publication failure\n'
+    return 1
+  }
+  [[ ! -e $h/latest && ! -L $h/latest ]] || {
+    printf '        the failed link operation still created latest\n'
     return 1
   }
 }
@@ -2031,6 +2267,39 @@ test_full_repo_bundle_restores_and_is_ok() {
   }
 }
 
+test_empty_repo_is_skipped_without_failing() {
+  # An unborn HEAD has no history for git bundle --all. That is a valid empty
+  # repository, so record the skip and still publish a completed snapshot.
+  local hh="$ROOT/emptyhome" d="$ROOT/emptydest" out rc s
+  mkdir -p "$hh/work/empty"
+  test_git -C "$hh/work/empty" init -q
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$hh" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        empty-repo backup exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s="$(snapshot_of "$d")"
+  [[ -f "$s/.shippi-complete" ]] || {
+    printf '        an empty repository prevented snapshot completion\n'
+    return 1
+  }
+  grep -q '^  repos: ok$' "$s/MANIFEST.txt" || {
+    printf '        MANIFEST does not report repos as ok\n'
+    return 1
+  }
+  grep -q 'bundle: skipped (no commits)' "$s/repos/repos.txt" || {
+    printf '        repos.txt does not record the empty repository as skipped\n'
+    return 1
+  }
+  [[ ! -e "$s/repos/work/empty.bundle" ]] || {
+    printf '        an empty repository produced a bundle\n'
+    return 1
+  }
+}
+
 test_shallow_repo_bundle_is_flagged_failed() {
   # A bundle made from a shallow clone passes `git bundle verify` (it reports "a
   # complete history") yet cannot be cloned in a fresh repo: the shallow
@@ -2102,6 +2371,7 @@ t '--dry-run writes nothing'                        test_dry_run_writes_nothing
 t '--fast still produces a valid snapshot'          test_fast_still_produces_a_valid_snapshot
 t 'a component failure exits 1 and keeps home'     test_component_failure_keeps_home_and_exits_1
 t 'a failed run does not prune older snapshots'    test_failed_run_does_not_prune
+t '--prune counts only completed snapshots'         test_prune_counts_only_completed_snapshots
 
 printf '\nreview regressions\n'
 t 'bundle paths keep the repo structure'           test_bundle_paths_preserve_structure
@@ -2119,12 +2389,14 @@ t 'a tag moved between listing and save is rejected' test_tag_moved_between_list
 t 'a failed archive rename fails the component'      test_failed_archive_rename_marks_component_failed
 t '--verify covers hidden-directory bundles'          test_verify_includes_hidden_directory_bundles
 t 'a full repo bundle restores and records ok'        test_full_repo_bundle_restores_and_is_ok
+t 'an empty repo is skipped without failing'          test_empty_repo_is_skipped_without_failing
 t 'a shallow repo is flagged, not recorded as ok'     test_shallow_repo_bundle_is_flagged_failed
 t 'a containerd-store archive is accepted'            test_containerd_store_archive_is_accepted
 t '--with-volumes streams archives client-side'       test_with_volumes_streams_archives_client_side
 t 'a failed run does not repoint latest'              test_failed_run_does_not_update_latest
 t '--prune 1 never removes the snapshot latest points at' test_prune_never_removes_latest_target
 t 'a user file at latest is preserved, not published'  test_user_file_at_latest_is_preserved_and_not_published
+t 'a failed latest link update exits 1'                 test_failed_latest_update_exits_1
 t 'an incomplete snapshot is not a link-dest source'  test_incomplete_snapshot_is_not_a_link_dest_source
 t 'a failed system probe is reported'              test_system_probe_failure_is_reported
 t 'a failed os-release copy fails the system probe' test_os_release_copy_failure_marks_system_failed
@@ -2132,6 +2404,7 @@ t '--verify accepts a relative path'               test_verify_accepts_a_relativ
 t 'sourcing the script is safe'                    test_sourcing_helpers_is_safe
 t 'the archive check survives a long listing'      test_archive_check_survives_a_long_listing
 t 'an overflowing --prune is rejected'             test_prune_overflow_is_rejected
+t 'checksum enumeration failure prevents completion' test_checksum_enumeration_failure_prevents_completion
 
 printf '\nbackup safety\n'
 t 'snapshot directories are mode 0700'               test_snapshot_directory_is_private
