@@ -120,8 +120,8 @@ also works while opencode is closed. In opencode `/quota` and the `/tokens_*` co
 
 ## Backups
 
-`shippi-backup` mirrors `$HOME`, saves every Docker image plus container and
-volume metadata, bundles every git repo under `$HOME`, and writes a small
+`shippi-backup` mirrors `$HOME`, saves every tagged Docker image plus container
+and volume metadata, bundles every git repo under `$HOME`, and writes a small
 system manifest to an external drive. It never needs sudo.
 
 ```bash

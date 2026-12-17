@@ -4,7 +4,7 @@
 It copies the data that matters and the context needed to put it back:
 
 - a mirror of `$HOME`;
-- every Docker image, plus container, volume, network and disk metadata;
+- every tagged Docker image, plus container, volume, network and disk metadata;
 - every git repository under `$HOME` as a portable bundle;
 - a small read-only system manifest.
 
@@ -95,9 +95,11 @@ One bad image does not lose the home snapshot.
   disk usage, network list and the `docker info` summary are always written.
 - **Git repositories.** Every repository under `$HOME` becomes a full-history
   bundle at `repos/<relpath>.bundle` and is verified with `git bundle verify`
-  while the repo is still on the box. Keeping the relative path means
-  `work/a/b` and `work/a__b` cannot collide; a pair of paths that would still
-  produce nested bundle paths fails the component instead of overwriting.
+  while the repo is still on the box, then cloned into a disposable bare
+  repository to check that it can stand alone. The clone catches missing
+  boundary objects that `git bundle verify` does not. Keeping the relative path
+  means `work/a/b` and `work/a__b` cannot collide; a pair of paths that would
+  still produce nested bundle paths fails the component instead of overwriting.
   Uncommitted changes are counted in `repos.txt`.
 - **System context.** Hostname, OS release, dpkg selections, enabled systemd
   units, crontab, fstab, block devices and disk usage. All read-only.
@@ -153,12 +155,16 @@ for changes, and deleting an old snapshot with `--prune` frees only the blocks
 no other snapshot still references.
 
 Snapshots are never overwritten. Two runs in the same second would collide, so
-the second refuses and writes nothing. `--prune N` keeps the N newest snapshots
-for this host and deletes older ones. `latest` points at the newest snapshot
-that completed; a run with a `FAILED` component leaves it on the previous clean
+the second refuses and writes nothing. `--prune N` keeps the N newest completed
+snapshots for this host and deletes older completed ones. Incomplete snapshots
+do not count toward N and are removed during pruning: they are neither valid
+restore points nor reuse sources. `latest` points at the newest snapshot that
+completed; a run with a `FAILED` component leaves it on the previous clean
 snapshot. Such a run does not prune at all either: the older snapshots may
 still be the only complete copy, and deleting them next to a partial one is how
-a backup becomes data loss.
+a backup becomes data loss. A failed `latest` link update also fails the run;
+a user-owned non-symlink entry at that path is preserved without failing the
+run, but publication and pruning are skipped.
 Directories without the `.shippi-snapshot` marker are never deleted, even if
 they sit inside the host directory, and the snapshot a run just created is
 never pruned away.
@@ -172,8 +178,8 @@ never pruned away.
   exit, so a script can choose one. vfat and exFAT mounts are not listed; they
   cannot hold the symlinks a `$HOME` mirror needs.
 - `--label NAME` - prefix the snapshot directory name.
-- `--prune N` (or `SHIPPI_BACKUP_KEEP`) - keep the N newest snapshots for this
-  host. `0`, the default, never deletes anything.
+- `--prune N` (or `SHIPPI_BACKUP_KEEP`) - keep the N newest completed snapshots
+  for this host. `0`, the default, never deletes anything.
 - `--with-volumes` - also export the contents of every Docker volume through a
   helper container (`SHIPPI_BACKUP_HELPER_IMAGE`, default `alpine:3`).
 - `--fast` - skip the post-copy home verification pass.
@@ -207,16 +213,17 @@ never pruned away.
 - With stdin not a TTY and no destination, the candidate list is printed to
   stderr and the command exits `2` instead of waiting for a prompt.
 
-Exit codes: `0` fully ok; `1` backup completed but a component failed;
-`2` usage or destination error, nothing written.
+Exit codes: `0` fully ok; `1` backup completed but a component or `latest`
+publication failed; `2` usage or destination error, nothing written.
 
 ## Verify a snapshot
 
-`--verify <snapshot-dir>` re-runs `sha256sum -c CHECKSUMS.sha256` and
-`git bundle verify` on every bundle, prints a one-line verdict per artefact,
-and exits `1` on any mismatch. `CHECKSUMS.sha256` covers Docker archives,
-bundles, the system files and `MANIFEST.txt`, using paths relative to the
-snapshot directory.
+`--verify <snapshot-dir>` re-runs `sha256sum -c CHECKSUMS.sha256` and checks
+each git bundle by cloning it into a disposable bare repository, so a bundle
+that cannot stand alone is reported `FAILED`. It prints a one-line verdict per
+artefact and exits `1` on any failed check. `CHECKSUMS.sha256` covers Docker
+archives, bundles, the system files and `MANIFEST.txt`, using paths relative to
+the snapshot directory.
 
 The `home/` tree is deliberately not hashed. Walking every file a second time
 costs more than the backup itself, and it would only prove that the copy is
@@ -233,8 +240,9 @@ checksums; it just trusts the first rsync.
 
 Restore with plain tools. `shippi-backup` itself is not needed on the restore
 machine; its `--verify` mode is only a convenience wrapper around
-`sha256sum -c` and `git bundle verify`. Everything below also works directly
-with `rsync`, `gzip`, `docker` and `git`.
+`sha256sum -c` and a check that clones each bundle into a disposable bare
+repository. Everything below also works directly with `rsync`, `gzip`, `docker`
+and `git`.
 
 1. **Pick a snapshot** and verify it first. If the repo (or a copy of the
    script) is available, `shippi-backup --verify` does both checks:
@@ -301,19 +309,23 @@ with `rsync`, `gzip`, `docker` and `git`.
    cat "$snap/docker/network.txt"
    ```
 
-   Re-create named volumes with `docker volume create <name>`, then recreate
-   containers from their original `docker run` or compose definition. If you
-   backed up volume contents with `--with-volumes`, restore each one:
+   Re-create named volumes with `docker volume create <name>`. If you backed up
+   volume contents with `--with-volumes`, restore each one before creating and
+   starting the container that uses it. The archive is streamed from the client,
+   so this works with remote Docker daemons too:
 
    ```bash
    docker volume create mydata
-   docker run --rm --network none \
-     -v mydata:/data \
-     -v "$snap/docker/volumes:/backup:ro" \
-     alpine:3 tar -xzf /backup/mydata.tar.gz -C /data
+   gzip -dc "$snap/docker/volumes/mydata.tar.gz" | \
+     docker run --rm -i --network none \
+       -v mydata:/data \
+       alpine:3 tar -xf - -C /data
    ```
 
-   Do this before starting the container that uses the volume.
+   Only after the restore succeeds, recreate and start containers from their
+   original `docker run` or compose definition. If a container must exist before
+   extraction, create it without starting it, then start it only after the volume
+   restore succeeds.
 
 5. **Restore git repositories.** Step 2 already restored `$HOME`, including
    every repository working tree that was there, so the bundle is normally only
