@@ -671,6 +671,26 @@ _archive_tags_share_one_image() {
   return 0
 }
 
+# A completed snapshot's .shippi-complete marker proves an earlier run
+# *finished*, not that an archive's bytes still match the checksum recorded in
+# that snapshot's CHECKSUMS.sha256. Before hardlinking a reused image archive,
+# compare it against that entry: if the entry is missing or the bytes differ,
+# the caller must fall through to a fresh save-and-validate instead of linking
+# damaged bytes into the new snapshot, where write_checksums would then record
+# them as the new baseline and --verify would bless the damage.
+_archive_reuse_is_intact() {
+  local snap="$1" name="$2" expected actual
+  [[ -f "$snap/CHECKSUMS.sha256" ]] || return 1
+  # CHECKSUMS.sha256 lines are "<hash>  <path relative to the snapshot dir>".
+  # The archive name is built from sanitised and hex characters only, so the
+  # field equality below never trips over awk pattern metacharacters.
+  expected="$(awk -v p="docker/images/$name" '$2 == p { print $1; exit }' "$snap/CHECKSUMS.sha256")"
+  [[ -n $expected ]] || return 1
+  actual="$(sha256sum -- "$snap/docker/images/$name" 2>/dev/null)" || return 1
+  actual="${actual%% *}"
+  [[ $actual == "$expected" ]]
+}
+
 docker_component() {
   if ! command -v docker >/dev/null 2>&1; then
     status_skip docker "no docker binary"
@@ -765,11 +785,14 @@ docker_component() {
     taghash="$(printf '%s\n' "${tags[@]}" | LC_ALL=C sort | sha256sum | cut -c1-12)"
     out="$dir/images/${safe}-${short}-${taghash}.tar.gz"
 
-    # Reuse only from a snapshot that actually finished. .shippi-complete is
-    # written after the checksums, so an archive from an interrupted run can
-    # never be hardlinked into a new snapshot.
+    # Reuse only from a snapshot that actually finished *and* whose archive
+    # still matches its recorded checksum. .shippi-complete is written after
+    # the checksums, so an archive from an interrupted run can never be
+    # hardlinked; the checksum re-check catches an archive damaged after the
+    # run completed, which the marker alone cannot prove.
     if [[ -n $PREV_SNAPSHOT && -f "$PREV_SNAPSHOT/.shippi-complete" &&
           -f "$PREV_SNAPSHOT/docker/images/${safe}-${short}-${taghash}.tar.gz" ]] &&
+      _archive_reuse_is_intact "$PREV_SNAPSHOT" "${safe}-${short}-${taghash}.tar.gz" &&
       ln "$PREV_SNAPSHOT/docker/images/${safe}-${short}-${taghash}.tar.gz" "$out" 2>/dev/null; then
       continue
     fi

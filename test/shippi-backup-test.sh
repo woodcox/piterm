@@ -915,6 +915,48 @@ test_interrupted_snapshot_is_not_reused() {
   }
 }
 
+test_corrupted_archive_is_not_reused() {
+  # .shippi-complete only proves the previous run finished, not that the
+  # archive bytes are still intact. Damage the archive *after* completion and
+  # leave the marker in place: the reuse path must notice the checksum mismatch
+  # and re-save, rather than hardlinking the damaged bytes into the new
+  # snapshot (where write_checksums would then bless them as the new baseline).
+  local d="$ROOT/corruptdest" out rc s1 s2 before after arch
+  printf 'fakeimage:latest\n' >"$FAKE_BIN/tags"
+  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        first run exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s1="$(snapshot_of "$d")"
+
+  arch="$(find "$s1/docker/images" -name '*.tar.gz' | head -n 1)"
+  printf 'not a gzip stream\n' >"$arch"
+  [[ -f "$s1/.shippi-complete" ]] || {
+    printf '        the first snapshot lost its completion marker\n'
+    return 1
+  }
+
+  before="$(wc -l <"$FAKE_BIN/save.log" | tr -d ' ')"
+  sleep 1
+  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        second run exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  after="$(wc -l <"$FAKE_BIN/save.log" | tr -d ' ')"
+  [[ $after -gt $before ]] || {
+    printf '        a corrupted archive was hardlinked instead of re-saved\n'
+    return 1
+  }
+  s2="$(snapshot_of "$d")"
+  arch="$(find "$s2/docker/images" -name '*.tar.gz' | head -n 1)"
+  gzip -t "$arch" 2>/dev/null || {
+    printf '        the new archive is not a valid gzip stream\n'
+    return 1
+  }
+}
+
 test_archive_without_recorded_id_is_rejected() {
   printf 'fakeimage:latest\n' >"$FAKE_BIN/tags"
   local badbin="$ROOT/idlessbin" d="$ROOT/idlessdest" out rc s
@@ -1521,6 +1563,7 @@ t 'a literal-backslash destination is excluded'    test_dest_with_literal_backsl
 t 'a destination ending in a newline is refused'   test_destination_with_newline_is_refused
 t 'a changed tag set re-saves the archive'         test_tag_set_change_forces_resave
 t 'an interrupted snapshot is not reused'          test_interrupted_snapshot_is_not_reused
+t 'a corrupted archive is re-saved, not hardlinked' test_corrupted_archive_is_not_reused
 t 'an archive without the recorded id is rejected' test_archive_without_recorded_id_is_rejected
 t 'a tag moved between listing and save is rejected' test_tag_moved_between_listing_and_save_is_rejected
 t 'a failed archive rename fails the component'      test_failed_archive_rename_marks_component_failed
