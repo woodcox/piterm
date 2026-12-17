@@ -9,7 +9,9 @@ It copies the data that matters and the context needed to put it back:
 - a small read-only system manifest.
 
 The point is a backup a normal user can run and a normal user can restore from.
-Nothing here needs root, a daemon, or a network connection.
+Nothing here needs root or sudo, and the command does not start its own Docker
+daemon. It does expect a reachable daemon, and `--with-volumes` may pull an
+uncached helper image with `docker run`.
 
 ## What a snapshot contains
 
@@ -260,11 +262,15 @@ with `rsync`, `gzip`, `docker` and `git`.
    rsync -aHAX --numeric-ids --delete "$snap/home/" "$HOME/"
    ```
 
-   If the snapshot cannot be moved, protect its subtree on the receiver side -
-   an excluded path is also excluded from `--delete`:
+   If the snapshot cannot be moved, run the fallback **without `--delete`**:
+   the receiver keeps any directory that is not in the snapshot, so nothing on
+   the backup drive is at risk. Do not add `--delete` with an `--exclude`
+   here - `--exclude=/backups` protects only that one path, and a backup under
+   a custom destination such as `$HOME/archives` is a different subtree that
+   `--delete` would remove, taking the snapshot with it.
 
    ```bash
-   rsync -aHAX --numeric-ids --delete --exclude=/backups "$snap/home/" "$HOME/"
+   rsync -aHAX --numeric-ids "$snap/home/" "$HOME/"
    ```
 
    If restoring to a fresh user, create the user first, then run rsync as that
