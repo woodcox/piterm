@@ -1242,6 +1242,128 @@ SHIM
   }
 }
 
+test_with_volumes_streams_archives_client_side() {
+  # A remote Docker context resolves `-v "$dir/volumes:/backup"` on the daemon
+  # host, so tar writing into the container could succeed there while the
+  # selected backup drive (on the client) gets nothing. The archive must be
+  # streamed to stdout and written by the client, then checked before it is
+  # published, so a failed or corrupt export never becomes a finalized archive.
+  local volbin="$ROOT/volbin" d="$ROOT/voldest" out rc s arch
+  mkdir -p "$volbin"
+  cat >"$volbin/docker" <<'SHIM'
+#!/usr/bin/env bash
+set -u
+case "${1:-}" in
+  info) printf 'Server Version: fake\n'; exit 0 ;;
+  image)
+    # No images: this test exercises the volume export path only.
+    exit 0
+    ;;
+  volume)
+    if [[ ${2:-} == ls && " $* " == *" -q "* ]]; then
+      printf 'goodvol\nbadvol\ncorruptvol\n'
+      exit 0
+    fi
+    if [[ ${2:-} == inspect ]]; then
+      printf '[]\n'
+      exit 0
+    fi
+    printf 'DRIVER    VOLUME NAME\n'
+    exit 0
+    ;;
+  run)
+    # The script runs: docker run --rm --network none -v "$vol:/data:ro" \
+    #   HELPER_IMAGE tar -cz -C /data .  -> write the tarball to stdout.
+    vol=""
+    for a in "$@"; do
+      case "$a" in
+        *:/data:ro) vol="${a%%:*}" ;;
+      esac
+    done
+    case "$vol" in
+      goodvol)
+        tmp="$(mktemp -d)"
+        printf 'volume payload\n' >"$tmp/payload.txt"
+        tar -cz -C "$tmp" . 2>/dev/null
+        rm -rf "$tmp"
+        exit 0
+        ;;
+      corruptvol)
+        # Exit 0 but a stream that is not a gzip archive: the client-side
+        # integrity check must reject it rather than publish it.
+        printf 'this is not a gzip stream\n'
+        exit 0
+        ;;
+      *)
+        # badvol (and anything unexpected) fails to export.
+        exit 1
+        ;;
+    esac
+    ;;
+  ps|system|network|save)
+    exit 0
+    ;;
+esac
+exit 0
+SHIM
+  chmod +x "$volbin/docker"
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$TEST_HOME" PATH="$volbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes --with-volumes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        --with-volumes exited %s, expected 0:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s="$(snapshot_of "$d")"
+
+  # The good volume's archive is written client-side into the snapshot.
+  arch="$s/docker/volumes/goodvol.tar.gz"
+  [[ -s $arch ]] || {
+    printf '        the exported volume archive is missing or empty\n'
+    return 1
+  }
+  gzip -t "$arch" 2>/dev/null || {
+    printf '        the exported volume archive is corrupt\n'
+    return 1
+  }
+  gzip -dc "$arch" 2>/dev/null | tar -xO ./payload.txt 2>/dev/null |
+    grep -q 'volume payload' || {
+    printf '        the volume archive does not contain the volume data\n'
+    return 1
+  }
+
+  # A failed export and a corrupt-but-successful export must not become
+  # finalized archives, and no .partial may survive.
+  [[ ! -e "$s/docker/volumes/badvol.tar.gz" ]] || {
+    printf '        a failed volume export left an archive\n'
+    return 1
+  }
+  [[ ! -e "$s/docker/volumes/corruptvol.tar.gz" ]] || {
+    printf '        a corrupt volume export was published\n'
+    return 1
+  }
+  [[ -z "$(find "$d" -name '*.partial' -print -quit 2>/dev/null)" ]] || {
+    printf '        a .partial file was left behind\n'
+    return 1
+  }
+
+  # Volume failures stay warning-only: docker is still ok, but the warnings are
+  # recorded so the run is auditable.
+  grep -q '^  docker: ok$' "$s/MANIFEST.txt" || {
+    printf '        MANIFEST does not report docker as ok\n'
+    return 1
+  }
+  grep -q 'badvol: export failed' "$s/MANIFEST.txt" || {
+    printf '        MANIFEST does not warn about the failed volume\n'
+    return 1
+  }
+  grep -q 'corruptvol: export failed' "$s/MANIFEST.txt" || {
+    printf '        MANIFEST does not warn about the corrupt volume\n'
+    return 1
+  }
+}
+
 test_failed_run_does_not_update_latest() {
   local d="$ROOT/latestdest" failbin="$ROOT/latestfail" out rc h target
   mkdir -p "$failbin"
@@ -1620,6 +1742,7 @@ t 'a tag moved between listing and save is rejected' test_tag_moved_between_list
 t 'a failed archive rename fails the component'      test_failed_archive_rename_marks_component_failed
 t '--verify covers hidden-directory bundles'          test_verify_includes_hidden_directory_bundles
 t 'a containerd-store archive is accepted'            test_containerd_store_archive_is_accepted
+t '--with-volumes streams archives client-side'       test_with_volumes_streams_archives_client_side
 t 'a failed run does not repoint latest'              test_failed_run_does_not_update_latest
 t 'an incomplete snapshot is not a link-dest source'  test_incomplete_snapshot_is_not_a_link_dest_source
 t 'a failed system probe is reported'              test_system_probe_failure_is_reported

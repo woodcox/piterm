@@ -851,16 +851,38 @@ docker_component() {
   # /var/lib/docker. Off by default: it pulls an image and can be slow.
   if (( WITH_VOLUMES )); then
     if mkdir -p -- "$dir/volumes" 2>/dev/null; then
-      local vol volsafe
+      local vol volsafe out partial
       for vol in "${volume_names[@]}"; do
         [[ -n $vol ]] || continue
         volsafe="${vol//[^A-Za-z0-9._-]/_}"
-        if ! docker run --rm --network none \
+        out="$dir/volumes/$volsafe.tar.gz"
+        # The tarball is written by the client, not through a daemon-side bind
+        # mount: `-v "$dir/volumes:/backup"` resolves the output directory on
+        # the daemon host, so with a remote Docker context tar can succeed there
+        # while the selected backup drive (on the client) receives nothing and
+        # the local checksum list then has no volume archive to check. Stream to
+        # a client-side .partial file and publish it only after it verifies,
+        # mirroring the image-archive path.
+        partial="$out.partial"
+        rm -f -- "$partial"
+        if docker run --rm --network none \
           -v "$vol:/data:ro" \
-          -v "$dir/volumes:/backup" \
-          "$HELPER_IMAGE" tar -czf "/backup/$volsafe.tar.gz" -C /data . \
-          >/dev/null 2>>"$WORK_TMP/docker-volumes.log"; then
+          "$HELPER_IMAGE" tar -cz -C /data . \
+          >"$partial" 2>>"$WORK_TMP/docker-volumes.log" &&
+          gzip -t -- "$partial" 2>/dev/null &&
+          ( set +o pipefail; gzip -dc -- "$partial" 2>/dev/null | tar -t ) \
+            >/dev/null 2>/dev/null; then
+          # A rename can still fail after the check passes, just as for image
+          # archives: discard rather than leave a volume unexported under an ok
+          # status.
+          if ! mv -- "$partial" "$out"; then
+            warn "volume $vol: could not move the checked archive into place; discarding it"
+            rm -f -- "$partial"
+            WARNINGS+=("volume $vol: export failed")
+          fi
+        else
           warn "volume $vol: export failed (see MANIFEST.txt)"
+          rm -f -- "$partial"
           WARNINGS+=("volume $vol: export failed")
         fi
       done
