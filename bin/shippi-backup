@@ -518,7 +518,10 @@ check_source_space() {
   if (( DEST_INSIDE_HOME )); then
     du_args+=(--exclude="$DEST_ABS")
   fi
-  est="$(du "${du_args[@]}" -- "$HOME" 2>/dev/null | awk '{print $1}' | head -n 1)" || est=0
+  # `du` measures a symlink argument rather than its target, so a symlinked
+  # $HOME would be counted as a few bytes and the source estimate would be far
+  # too low. Measure the resolved path instead.
+  est="$(du "${du_args[@]}" -- "$HOME_ABS" 2>/dev/null | awk '{print $1}' | head -n 1)" || est=0
   [[ $est =~ ^[0-9]+$ ]] || est=0
   EST_BYTES="$est"
 
@@ -904,10 +907,15 @@ find_home_repos() {
   local gitpath p c
   local -a prune_paths=()
   local -a expr=()
+  # Walk HOME_ABS, not $HOME: find (default -P) does not descend into a symlink
+  # given as the starting point, so a symlinked $HOME would return nothing and
+  # every repo would be recorded as skipped. The prune paths and the case guard
+  # below must be expressed in the same resolved terms so they still match the
+  # walk's output.
   for c in "${HOME_CACHE_PATHS[@]}"; do
-    prune_paths+=("$HOME/$c")
+    prune_paths+=("$HOME_ABS/$c")
     (( ${#expr[@]} )) && expr+=(-o )
-    expr+=(-path "$HOME/$c")
+    expr+=(-path "$HOME_ABS/$c")
   done
   if (( DEST_INSIDE_HOME )); then
     expr+=(-o -path "$DEST_ABS")
@@ -921,7 +929,7 @@ find_home_repos() {
     p="${gitpath%/.git}"
     [[ -n $p ]] || continue
     case "$p" in
-      "$HOME/node_modules"|"$HOME/node_modules/"*|*/node_modules|*/node_modules/*) continue ;;
+      "$HOME_ABS/node_modules"|"$HOME_ABS/node_modules/"*|*/node_modules|*/node_modules/*) continue ;;
     esac
     for c in "${prune_paths[@]}"; do
       case "$p" in
@@ -929,7 +937,7 @@ find_home_repos() {
       esac
     done
     printf '%s\0' "$p"
-  done < <(find "$HOME" \( "${expr[@]}" -o -name node_modules \) -prune -o -name .git -prune -print0 2>/dev/null)
+  done < <(find "$HOME_ABS" \( "${expr[@]}" -o -name node_modules \) -prune -o -name .git -prune -print0 2>/dev/null)
 }
 
 repos_component() {
@@ -954,7 +962,7 @@ repos_component() {
   # repos must never produce bundle paths where one is the parent directory of
   # the other (e.g. `a` and `a.bundle/x`), so detect that before writing.
   for repo in "${repos[@]}"; do
-    rel="${repo#"$HOME"/}"
+    rel="${repo#"$HOME_ABS"/}"
     if [[ $rel == "$repo" || -z $rel ]]; then
       rel="HOME"
     fi

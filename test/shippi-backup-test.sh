@@ -833,6 +833,52 @@ test_destination_with_newline_is_refused() {
   }
 }
 
+test_symlinked_home_repos_are_discovered() {
+  # GNU find (default -P) does not descend into a symlink given as a starting
+  # point, so a $HOME that is itself a symlink used to make find_home_repos see
+  # nothing and record every repo as skipped. The walk must use the resolved
+  # home (HOME_ABS), not $HOME.
+  local realhome="$ROOT/symlink-real-home"
+  local linkhome="$ROOT/symlink-home"
+  local d="$ROOT/symlinkdest"
+  local out rc s
+
+  mkdir -p "$realhome/work/repo"
+  printf 'data\n' >"$realhome/work/repo/file.txt"
+  test_git -C "$realhome/work/repo" init -q
+  test_git -C "$realhome/work/repo" config user.email test@example.com
+  test_git -C "$realhome/work/repo" config user.name Test
+  test_git -C "$realhome/work/repo" add file.txt
+  test_git -C "$realhome/work/repo" commit -qm 'initial'
+  ln -s "$realhome" "$linkhome"
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$linkhome" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        backup with a symlinked HOME exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+
+  s="$(snapshot_of "$d")"
+  cmp -s "$realhome/work/repo/file.txt" "$s/home/work/repo/file.txt" || {
+    printf '        home data was not copied under a symlinked HOME\n'
+    return 1
+  }
+  [[ -s "$s/repos/work/repo.bundle" ]] || {
+    printf '        repo bundle missing under a symlinked HOME\n'
+    return 1
+  }
+  test_git -C "$realhome/work/repo" bundle verify "$s/repos/work/repo.bundle" >/dev/null 2>&1 || {
+    printf '        repo bundle under a symlinked HOME does not verify\n'
+    return 1
+  }
+  grep -q '^  repos: ok$' "$s/MANIFEST.txt" || {
+    printf '        MANIFEST does not report repos as ok:\n%s\n' "$(grep '^  repos:' "$s/MANIFEST.txt")"
+    return 1
+  }
+}
+
 test_tag_set_change_forces_resave() {
   local d="$ROOT/tagdest" out rc s1 s2 before after
   printf 'fakeimage:latest\n' >"$FAKE_BIN/tags"
@@ -1733,6 +1779,7 @@ t 'bundle paths keep the repo structure'           test_bundle_paths_preserve_st
 t 'a glob-character destination is excluded'       test_dest_with_glob_chars_is_excluded
 t 'a literal-backslash destination is excluded'    test_dest_with_literal_backslash_is_excluded
 t 'a destination ending in a newline is refused'   test_destination_with_newline_is_refused
+t 'a symlinked HOME still discovers and bundles repos' test_symlinked_home_repos_are_discovered
 t 'a changed tag set re-saves the archive'         test_tag_set_change_forces_resave
 t 'an interrupted snapshot is not reused'          test_interrupted_snapshot_is_not_reused
 t 'a corrupted archive is re-saved, not hardlinked' test_corrupted_archive_is_not_reused
