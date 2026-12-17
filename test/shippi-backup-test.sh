@@ -1748,6 +1748,87 @@ test_yes_without_dest_does_not_prompt() {
 
 # ---------------------------------------------------------------------------
 
+test_full_repo_bundle_restores_and_is_ok() {
+  # The positive half of the shallow-bundle regression: a full (non-shallow)
+  # repo's bundle must survive the standalone restore check — cloning it in a
+  # throwaway repo must resolve every ref — and record repos as ok.
+  local hh="$ROOT/fullhome" d="$ROOT/fulldest" out rc s bundle
+  mkdir -p "$hh/work/repo"
+  test_git -C "$hh/work/repo" init -q
+  test_git -C "$hh/work/repo" config user.email test@example.com
+  test_git -C "$hh/work/repo" config user.name Test
+  printf 'one\n' >"$hh/work/repo/README.md"
+  test_git -C "$hh/work/repo" add README.md
+  test_git -C "$hh/work/repo" commit -qm 'initial'
+  printf 'two\n' >"$hh/work/repo/README.md"
+  test_git -C "$hh/work/repo" add README.md
+  test_git -C "$hh/work/repo" commit -qm 'second'
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$hh" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        full-repo backup exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s="$(snapshot_of "$d")"
+  grep -q '^  repos: ok$' "$s/MANIFEST.txt" || {
+    printf '        MANIFEST does not report repos as ok\n'
+    return 1
+  }
+  bundle="$s/repos/work/repo.bundle"
+  [[ -s $bundle ]] || {
+    printf '        full repo bundle missing or empty\n'
+    return 1
+  }
+}
+
+test_shallow_repo_bundle_is_flagged_failed() {
+  # A bundle made from a shallow clone passes `git bundle verify` (it reports "a
+  # complete history") yet cannot be cloned in a fresh repo: the shallow
+  # boundary's parents are missing. The repos component must detect the shallow
+  # source, record FAILED instead of ok, and leave no bundle behind.
+  local hh="$ROOT/shallowhome" d="$ROOT/shallowdest" origin="$ROOT/shallow-origin"
+  local out rc s
+  mkdir -p "$hh" "$origin"
+  test_git -C "$origin" init -q
+  test_git -C "$origin" config user.email test@example.com
+  test_git -C "$origin" config user.name Test
+  printf 'one\n' >"$origin/README.md"
+  test_git -C "$origin" add README.md
+  test_git -C "$origin" commit -qm 'initial'
+  printf 'two\n' >"$origin/README.md"
+  test_git -C "$origin" add README.md
+  test_git -C "$origin" commit -qm 'second'
+  test_git clone -q --depth 1 "file://$origin" "$hh/work/shallow" || {
+    printf '        could not create the shallow fixture clone\n'
+    return 1
+  }
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$hh" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 1 ]] || {
+    printf '        shallow-repo backup exited %s, expected 1:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s="$(snapshot_of "$d")"
+  grep -q '^  repos: FAILED: ' "$s/MANIFEST.txt" || {
+    printf '        MANIFEST does not report repos as failed:\n%s\n' "$(grep '^  repos:' "$s/MANIFEST.txt")"
+    return 1
+  }
+  [[ ! -e "$s/repos/work/shallow.bundle" ]] || {
+    printf '        a shallow repo produced a bundle that was kept\n'
+    return 1
+  }
+  grep -q 'shallow' "$s/repos/repos.txt" || {
+    printf '        repos.txt does not name the shallow source:\n%s\n' "$(cat "$s/repos/repos.txt")"
+    return 1
+  }
+}
+
+# ---------------------------------------------------------------------------
+
 setup_fixture
 
 printf '\nargument handling\n'
@@ -1788,6 +1869,8 @@ t 'an archive with a corrupt gzip CRC is rejected' test_archive_with_corrupt_gzi
 t 'a tag moved between listing and save is rejected' test_tag_moved_between_listing_and_save_is_rejected
 t 'a failed archive rename fails the component'      test_failed_archive_rename_marks_component_failed
 t '--verify covers hidden-directory bundles'          test_verify_includes_hidden_directory_bundles
+t 'a full repo bundle restores and records ok'        test_full_repo_bundle_restores_and_is_ok
+t 'a shallow repo is flagged, not recorded as ok'     test_shallow_repo_bundle_is_flagged_failed
 t 'a containerd-store archive is accepted'            test_containerd_store_archive_is_accepted
 t '--with-volumes streams archives client-side'       test_with_volumes_streams_archives_client_side
 t 'a failed run does not repoint latest'              test_failed_run_does_not_update_latest

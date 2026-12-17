@@ -940,6 +940,24 @@ find_home_repos() {
   done < <(find "$HOME_ABS" \( "${expr[@]}" -o -name node_modules \) -prune -o -name .git -prune -print0 2>/dev/null)
 }
 
+# `git bundle verify` is not a restore test: a bundle made from a shallow clone
+# omits the parents its boundary commits need, yet verify still calls it "a
+# complete history", and cloning that bundle in a fresh repository fails at the
+# missing objects. Cloning the bundle into a throwaway bare repo is the real
+# check — the clone's fetch traverses every referenced object, so a bundle that
+# cannot stand on its own fails here instead of being blessed as a restore
+# point.
+_bundle_restores() {
+  local bundle="$1" tmp
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/shippi-bundle.XXXXXX")" || return 1
+  if git clone -q --bare -- "$bundle" "$tmp/repo" >/dev/null 2>&1; then
+    rm -rf -- "$tmp"
+    return 0
+  fi
+  rm -rf -- "$tmp"
+  return 1
+}
+
 repos_component() {
   local outdir="$SNAP_DIR/repos"
   local -a repos=() rels=() bundles=()
@@ -993,6 +1011,16 @@ repos_component() {
       continue
     fi
 
+    # A shallow clone's history stops at the shallow boundary, and the bundle
+    # omits the parents those boundary commits need, so it verifies but cannot
+    # be cloned in a fresh repo. Detect the source and refuse it up front rather
+    # than writing a bundle that is not a restore point.
+    if [[ $(git -C "$repo" rev-parse --is-shallow-repository 2>/dev/null) == true ]]; then
+      failed=1
+      printf 'path: %s\n  bundle: FAILED shallow repository (cannot produce a standalone bundle)\n\n' "$rel" >>"$outdir/repos.txt"
+      continue
+    fi
+
     if ! git -C "$repo" bundle create "$bundle" --all >/dev/null 2>>"$WORK_TMP/repos.log"; then
       rm -f -- "$bundle"
       failed=1
@@ -1005,6 +1033,16 @@ repos_component() {
     if ! git -C "$repo" bundle verify "$bundle" >/dev/null 2>>"$WORK_TMP/repos.log"; then
       failed=1
       printf 'path: %s\n  bundle: FAILED verification\n\n' "$rel" >>"$outdir/repos.txt"
+      continue
+    fi
+
+    # Verification is still not a restore test (a shallow bundle passes it), so
+    # confirm the bundle clones into an empty repository on its own. This is the
+    # check that catches a bundle whose objects are not self-contained.
+    if ! _bundle_restores "$bundle"; then
+      rm -f -- "$bundle"
+      failed=1
+      printf 'path: %s\n  bundle: FAILED standalone restore (objects missing outside the source repo)\n\n' "$rel" >>"$outdir/repos.txt"
       continue
     fi
 
@@ -1021,7 +1059,7 @@ repos_component() {
   done
 
   if (( failed )); then
-    status_fail repos "one or more bundles failed to create or verify"
+    status_fail repos "one or more bundles failed to create, verify, or restore"
     return 1
   fi
   status_ok repos
@@ -1235,7 +1273,7 @@ set_latest() {
 
 verify_snapshot() {
   local dir="${1%/}"
-  local hash_out hash_rc=0 ok=0 bad=0 bundle tmp
+  local hash_out hash_rc=0 ok=0 bad=0 bundle
   local bundles=()
 
   if [[ -z $dir || ! -d $dir ]]; then
@@ -1269,13 +1307,11 @@ verify_snapshot() {
   mapfile -d '' -t bundles < <(find "$dir/repos" -type f -name '*.bundle' -print0 2>/dev/null)
 
   if (( ${#bundles[@]} )); then
-    tmp="$(mktemp -d "${TMPDIR:-/tmp}/shippi-verify.XXXXXX")" || {
-      err "could not create a temporary git repository"
-      exit 1
-    }
-    git init -q "$tmp" >/dev/null 2>&1 || true
     for bundle in "${bundles[@]}"; do
-      if git -C "$tmp" bundle verify -- "$bundle" >/dev/null 2>&1; then
+      # `git bundle verify` would bless a shallow-sourced bundle whose boundary
+      # parents are missing; clone it instead, so only a bundle that restores on
+      # its own is reported OK.
+      if _bundle_restores "$bundle"; then
         printf '%s: bundle OK\n' "${bundle#"$dir"/}"
         ok=$((ok + 1))
       else
@@ -1283,7 +1319,6 @@ verify_snapshot() {
         bad=$((bad + 1))
       fi
     done
-    rm -rf -- "$tmp"
   else
     printf 'repos: no bundles to verify\n'
   fi
