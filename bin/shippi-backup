@@ -735,7 +735,7 @@ docker_component() {
 
   local dir="$SNAP_DIR/docker"
   local failed=0
-  local container_q volume_q listing id ref short out safe partial taghash listing_file
+  local container_q volume_q listing id ref short out safe partial taghash listing_file platforms
   local vol identity current_identity
   local -a container_ids=()
   local -a volume_names=()
@@ -822,11 +822,18 @@ docker_component() {
     safe="${safe//[^A-Za-z0-9._-]/_}"
     [[ -n $safe ]] || safe="image"
 
-    # The filename records a hash of the whole sorted tag set, not just
-    # tags[0]: an image that gains a second tag must produce a different name
-    # or the previous archive would be hardlinked and the new tag silently
-    # dropped from the snapshot.
-    taghash="$(printf '%s\n' "${tags[@]}" | LC_ALL=C sort | sha256sum | cut -c1-12)"
+    # The filename records a hash of the whole sorted tag set *and* the image's
+    # manifest descriptors. Hashing only tags[0] would drop a second tag on
+    # hardlink reuse; hashing only the image ID would not change when a platform
+    # variant is added that leaves the preferred platform (and thus the listed
+    # ID) unchanged, yet `docker save` with no --platform writes every locally
+    # present variant. The containerd store exposes the platform manifests in
+    # `.Manifests`; folding their descriptors into the name makes a changed
+    # platform set change the name and force a fresh save instead of reusing an
+    # archive that lacks the new variant. On a store without that field the
+    # inspect fails and the empty string keeps reuse working, just unguarded.
+    platforms="$(docker image inspect --format '{{json .Manifests}}' "${tags[0]}" 2>/dev/null)" || platforms=""
+    taghash="$(printf '%s\n' "${tags[@]}" "$platforms" | LC_ALL=C sort | sha256sum | cut -c1-12)"
     out="$dir/images/${safe}-${short}-${taghash}.tar.gz"
 
     # Reuse only from a snapshot that actually finished *and* whose archive

@@ -79,17 +79,19 @@ One bad image does not lose the home snapshot.
   `docker load` restores the name; saving a bare image ID would write
   `"RepoTags": null` and load back an untagged image. Every tag of an image ID
   goes into the same archive, and the archive name carries a hash of the whole
-  tag set: an image that gains a second tag gets a new name, so the new tag is
-  never silently left out of a snapshot. Dangling-only images are skipped
-  because they have no usable name.
+  tag set and the image's platform set: an image that gains a second tag, or a
+  platform variant without changing the preferred platform, gets a new name, so
+  the new tag or variant is never silently left out of a snapshot. Dangling-only
+  images are skipped because they have no usable name.
   Each archive is written to `<name>.partial` and renamed into place only after
   the check passes, so a killed `docker save | gzip` cannot leave a truncated
   file at the real path. The check reads the archive's own table of contents
   and requires it to contain the recorded image ID: a tag that moved between
   the listing and the save, or a truncated stream, fails the component instead
   of producing a mislabelled backup.
-  An image whose archive name (image ID plus tag-set hash) matches one in the
-  previous *completed* snapshot is hardlinked instead of re-saved, so a static
+  An image whose archive name (image ID plus tag-set and platform-set hash)
+  matches one in the previous *completed* snapshot is hardlinked instead of
+  re-saved, so a static
   image set is paid for once.
 - **Docker metadata.** Container inspection, the container list, volume list,
   disk usage, network list and the `docker info` summary are always written.
@@ -145,8 +147,8 @@ The first run is a full copy and costs roughly the size of `$HOME` plus the
 images. Later runs use `rsync --link-dest` against the previous snapshot of the
 same host: a file whose content and metadata did not change is hardlinked into
 the new snapshot instead of copied. Docker images whose archive name (image ID
-plus tag-set hash) is present in the previous *completed* snapshot are
-hardlinked too, so an unchanged 4 GiB image set is not rewritten. A snapshot
+plus tag-set and platform-set hash) is present in the previous *completed*
+snapshot are hardlinked too, so an unchanged 4 GiB image set is not rewritten. A snapshot
 without `.shippi-complete` is never a reuse source: its archives and home
 mirror may be partial. Reuse (both `rsync --link-dest` and the Docker archive
 hardlinks) skips an incomplete snapshot and falls back to the newest completed

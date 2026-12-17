@@ -141,6 +141,16 @@ case "${1:-}" in
       printf 'sha256:2222222222222222222222222222222222222222222222222222222222222222\t<none>:<none>\n'
       exit 0
     fi
+    if [[ ${2:-} == inspect ]]; then
+      # The image's platform set, mutable via <shim dir>/platforms so a test
+      # can add a platform variant without changing the image ID or tags.
+      if [[ -f $here/platforms ]]; then
+        cat "$here/platforms"
+      else
+        printf 'linux/amd64\n'
+      fi
+      exit 0
+    fi
     ;;
   save)
     # Record every save so a test can prove an unchanged image is not saved
@@ -1111,6 +1121,47 @@ test_tag_set_change_forces_resave() {
     return 1
   }
   printf 'fakeimage:latest\n' >"$FAKE_BIN/tags"
+}
+
+test_platform_set_change_forces_resave() {
+  # `docker save` with no --platform writes every locally present variant. The
+  # image ID and tag set stay the same when a variant is added that does not
+  # change the preferred platform, so reuse must key on the platform set too:
+  # a changed set must re-save rather than hardlink an archive that lacks the
+  # new variant.
+  local d="$ROOT/platformdest" out rc s1 s2 before after
+  rm -f "$FAKE_BIN/platforms"
+  printf 'fakeimage:latest\n' >"$FAKE_BIN/tags"
+  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        first run exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s1="$(snapshot_of "$d")"
+  before="$(wc -l <"$FAKE_BIN/save.log" | tr -d ' ')"
+
+  # The image gains a platform variant; the listed ID and tags are unchanged.
+  printf 'linux/amd64\nlinux/arm64\n' >"$FAKE_BIN/platforms"
+  sleep 1
+  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        second run exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s2="$(snapshot_of "$d")"
+  after="$(wc -l <"$FAKE_BIN/save.log" | tr -d ' ')"
+  [[ $after -gt $before ]] || {
+    printf '        a changed platform set reused the old archive (saves %s -> %s)\n' "$before" "$after"
+    return 1
+  }
+  local a1 a2
+  a1="$(find "$s1/docker/images" -name '*.tar.gz' | head -n 1)"
+  a2="$(find "$s2/docker/images" -name '*.tar.gz' | head -n 1)"
+  [[ ${a1##*/} != "${a2##*/}" ]] || {
+    printf '        archive name did not change with the platform set\n'
+    return 1
+  }
+  rm -f "$FAKE_BIN/platforms"
 }
 
 test_interrupted_snapshot_is_not_reused() {
@@ -2381,6 +2432,7 @@ t 'a literal-backslash destination is excluded'    test_dest_with_literal_backsl
 t 'a destination ending in a newline is refused'   test_destination_with_newline_is_refused
 t 'a symlinked HOME still discovers and bundles repos' test_symlinked_home_repos_are_discovered
 t 'a changed tag set re-saves the archive'         test_tag_set_change_forces_resave
+t 'a changed platform set re-saves the archive'    test_platform_set_change_forces_resave
 t 'an interrupted snapshot is not reused'          test_interrupted_snapshot_is_not_reused
 t 'a corrupted archive is re-saved, not hardlinked' test_corrupted_archive_is_not_reused
 t 'an archive without the recorded id is rejected' test_archive_without_recorded_id_is_rejected
