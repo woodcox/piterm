@@ -1495,6 +1495,44 @@ SHIM
   }
 }
 
+test_os_release_copy_failure_marks_system_failed() {
+  # `cp /etc/os-release` failing must fail the system component just like any
+  # other required probe: the empty fallback file stays so the manifest still
+  # lists the probe, but `failed`/`failed_items` are recorded and the run must
+  # not complete or repoint latest.
+  local cbin="$ROOT/cpfail" d="$ROOT/cpfaildest" out rc s h
+  mkdir -p "$cbin"
+  cat >"$cbin/cp" <<'SHIM'
+#!/usr/bin/env bash
+# Only the os-release copy fails; the fstab copy and everything else keep working.
+[[ ${1:-} == /etc/os-release ]] && exit 1
+exec /bin/cp "$@"
+SHIM
+  chmod +x "$cbin/cp"
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$TEST_HOME" PATH="$cbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 1 ]] || {
+    printf '        a failed os-release copy exited %s, expected 1:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s="$(snapshot_of "$d")"
+  grep -q '^  system: FAILED: probes failed: os-release$' "$s/MANIFEST.txt" || {
+    printf '        MANIFEST does not report the os-release probe failure\n'
+    return 1
+  }
+  [[ ! -f "$s/.shippi-complete" ]] || {
+    printf '        a failed run wrote the completion marker\n'
+    return 1
+  }
+  h="$(dirname "$s")"
+  [[ ! -e "$h/latest" ]] || {
+    printf '        a failed run repointed latest\n'
+    return 1
+  }
+}
+
 test_verify_accepts_a_relative_path() {
   local s out rc
   s="$(newest_snapshot)" || return 1
@@ -1876,6 +1914,7 @@ t '--with-volumes streams archives client-side'       test_with_volumes_streams_
 t 'a failed run does not repoint latest'              test_failed_run_does_not_update_latest
 t 'an incomplete snapshot is not a link-dest source'  test_incomplete_snapshot_is_not_a_link_dest_source
 t 'a failed system probe is reported'              test_system_probe_failure_is_reported
+t 'a failed os-release copy fails the system probe' test_os_release_copy_failure_marks_system_failed
 t '--verify accepts a relative path'               test_verify_accepts_a_relative_path
 t 'sourcing the script is safe'                    test_sourcing_helpers_is_safe
 t 'the archive check survives a long listing'      test_archive_check_survives_a_long_listing

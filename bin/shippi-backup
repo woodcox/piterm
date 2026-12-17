@@ -1079,7 +1079,11 @@ system_component() {
   { hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || printf 'unknown\n'; } >"$dir/host.txt" 2>/dev/null || true
 
   if [[ -r /etc/os-release ]]; then
-    cp /etc/os-release "$dir/os-release.txt" 2>/dev/null || : >"$dir/os-release.txt"
+    if ! cp /etc/os-release "$dir/os-release.txt" 2>/dev/null; then
+      : >"$dir/os-release.txt"
+      failed=1
+      failed_items+=("os-release")
+    fi
   else
     printf '# /etc/os-release is not readable\n' >"$dir/os-release.txt"
   fi
