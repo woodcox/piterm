@@ -298,14 +298,18 @@ filesystem_type() {
 
 # rsync filter patterns treat `* ? [ ]` as glob syntax (and `\` escapes them),
 # so a path written verbatim into an exclude file can match the wrong directory.
-# Escape those characters before the path is written.
+# Escape those characters before the path is written — but only when a wildcard
+# is present: a pattern with no `*`, `?` or `[` is matched literally, and
+# escaping a literal `\` or `]` there would stop it matching the real directory.
 _rsync_escape() {
   local s="$1"
-  s="${s//\\/\\\\}"
-  s="${s//\*/\\*}"
-  s="${s//\?/\\?}"
-  s="${s//\[/\\[}"
-  s="${s//\]/\\]}"
+  if [[ $s == *'*'* || $s == *'?'* || $s == *'['* ]]; then
+    s="${s//\\/\\\\}"
+    s="${s//\*/\\*}"
+    s="${s//\?/\\?}"
+    s="${s//\[/\\[}"
+    s="${s//\]/\\]}"
+  fi
   printf '%s\n' "$s"
 }
 

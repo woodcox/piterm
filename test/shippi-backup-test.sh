@@ -781,6 +781,32 @@ test_dest_with_glob_chars_is_excluded() {
   }
 }
 
+test_dest_with_literal_backslash_is_excluded() {
+  # A destination with a literal backslash has no wildcard, so rsync matches it
+  # literally. Doubling the backslash in the exclude rule would stop it matching
+  # and let the destination be copied into its own source tree.
+  local gh="$ROOT/backslashhome" out rc s
+  mkdir -p "$gh/work"
+  printf 'data\n' >"$gh/work/file.txt"
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$gh" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$gh/backup\b" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        backup into a backslash path exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s="$(snapshot_of "$gh/backup\b")"
+  [[ ! -e "$s/home/backup\b" ]] || {
+    printf '        the destination was copied into the snapshot\n'
+    return 1
+  }
+  [[ -f "$s/home/work/file.txt" ]] || {
+    printf '        home data was lost\n'
+    return 1
+  }
+}
+
 test_tag_set_change_forces_resave() {
   local d="$ROOT/tagdest" out rc s1 s2 before after
   printf 'fakeimage:latest\n' >"$FAKE_BIN/tags"
@@ -1465,6 +1491,7 @@ t 'a failed run does not prune older snapshots'    test_failed_run_does_not_prun
 printf '\nreview regressions\n'
 t 'bundle paths keep the repo structure'           test_bundle_paths_preserve_structure
 t 'a glob-character destination is excluded'       test_dest_with_glob_chars_is_excluded
+t 'a literal-backslash destination is excluded'    test_dest_with_literal_backslash_is_excluded
 t 'a changed tag set re-saves the archive'         test_tag_set_change_forces_resave
 t 'an interrupted snapshot is not reused'          test_interrupted_snapshot_is_not_reused
 t 'an archive without the recorded id is rejected' test_archive_without_recorded_id_is_rejected
