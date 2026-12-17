@@ -316,6 +316,19 @@ _rsync_escape() {
   printf '%s\n' "$s"
 }
 
+# Unlike rsync's literal patterns, find -path always treats a backslash as an
+# escape, even when no wildcard is present. Escape every glob character so a
+# literal cache or destination path cannot prune a glob-matching sibling.
+_find_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\*/\\*}"
+  s="${s//\?/\\?}"
+  s="${s//\[/\\[}"
+  s="${s//\]/\\]}"
+  printf '%s\n' "$s"
+}
+
 nearest_existing() {
   local p="$1" parent
   [[ "$p" == /* ]] || p="$(pwd)/$p"
@@ -420,7 +433,7 @@ choose_destination() {
 }
 
 validate_destination() {
-  local dest="$1" anchor dest_dev root_dev fstype
+  local dest="$1" anchor dest_dev root_dev dest_fsid root_fsid fstype
 
   [[ -n $dest ]] || {
     err "no destination given"
@@ -494,7 +507,20 @@ validate_destination() {
     err "cannot stat /"
     return 1
   }
-  if [[ $dest_dev == "$root_dev" && $ALLOW_UNMOUNTED -eq 0 ]]; then
+  # Btrfs gives each subvolume a distinct st_dev even when it shares the root
+  # filesystem's storage, so device IDs alone would accept another subvolume
+  # of /. The statfs filesystem ID is shared by those subvolumes but differs
+  # for a separately mounted backup filesystem; refuse on either match.
+  dest_fsid="$(stat -f -c %i -- "$anchor" 2>/dev/null)" || {
+    err "cannot stat filesystem for destination anchor $anchor"
+    return 1
+  }
+  root_fsid="$(stat -f -c %i -- / 2>/dev/null)" || {
+    err "cannot stat filesystem for /"
+    return 1
+  }
+  if [[ $ALLOW_UNMOUNTED -eq 0 &&
+        ( $dest_dev == "$root_dev" || $dest_fsid == "$root_fsid" ) ]]; then
     err "destination $DEST_ABS is on the same filesystem as / (drive not mounted?)"
     err "mount the drive, or pass --allow-unmounted if this is intentional"
     return 1
@@ -710,9 +736,11 @@ docker_component() {
   local dir="$SNAP_DIR/docker"
   local failed=0
   local container_q volume_q listing id ref short out safe partial taghash listing_file
+  local vol identity current_identity
   local -a container_ids=()
   local -a volume_names=()
   declare -A refs=()
+  declare -A volume_identities=()
 
   if ! mkdir -p -- "$dir/images" 2>/dev/null; then
     status_fail docker "could not create $dir"
@@ -738,6 +766,16 @@ docker_component() {
     if ! docker volume inspect "${volume_names[@]}" >"$dir/volumes.json" 2>/dev/null; then
       printf '[]\n' >"$dir/volumes.json"
       failed=1
+    fi
+    if (( WITH_VOLUMES )); then
+      # A volume name can be deleted and reused before docker run binds it.
+      # CreatedAt changes with the instance, so retain it beside the metadata
+      # and compare it after export instead of silently pairing old metadata
+      # with bytes from a replacement volume.
+      for vol in "${volume_names[@]}"; do
+        identity="$(docker volume inspect --format '{{.CreatedAt}}' "$vol" 2>/dev/null)" || identity=""
+        volume_identities["$vol"]="$identity"
+      done
     fi
   else
     printf '[]\n' >"$dir/volumes.json"
@@ -857,9 +895,14 @@ docker_component() {
   # /var/lib/docker. Off by default: it pulls an image and can be slow.
   if (( WITH_VOLUMES )); then
     if mkdir -p -- "$dir/volumes" 2>/dev/null; then
-      local vol volsafe out partial
+      local volsafe out partial
       for vol in "${volume_names[@]}"; do
         [[ -n $vol ]] || continue
+        if [[ -z ${volume_identities[$vol]:-} ]]; then
+          warn "volume $vol: could not confirm its identity; export failed"
+          WARNINGS+=("volume $vol: export failed")
+          continue
+        fi
         volsafe="${vol//[^A-Za-z0-9._-]/_}"
         out="$dir/volumes/$volsafe.tar.gz"
         # The tarball is written by the client, not through a daemon-side bind
@@ -878,6 +921,13 @@ docker_component() {
           gzip -t -- "$partial" 2>/dev/null &&
           ( set +o pipefail; gzip -dc -- "$partial" 2>/dev/null | tar -t ) \
             >/dev/null 2>/dev/null; then
+          current_identity="$(docker volume inspect --format '{{.CreatedAt}}' "$vol" 2>/dev/null)" || current_identity=""
+          if [[ $current_identity != "${volume_identities[$vol]}" ]]; then
+            warn "volume $vol: identity changed or could not be confirmed after export; discarding archive"
+            rm -f -- "$partial"
+            WARNINGS+=("volume $vol: export failed (volume identity changed)")
+            continue
+          fi
           # A rename can still fail after the check passes, just as for image
           # archives: discard rather than leave a volume unexported under an ok
           # status.
@@ -907,21 +957,25 @@ docker_component() {
 }
 
 find_home_repos() {
-  local gitpath p c
+  local gitpath p c pattern
   local -a prune_paths=()
   local -a expr=()
   # Walk HOME_ABS, not $HOME: find (default -P) does not descend into a symlink
   # given as the starting point, so a symlinked $HOME would return nothing and
   # every repo would be recorded as skipped. The prune paths and the case guard
   # below must be expressed in the same resolved terms so they still match the
-  # walk's output.
+  # walk's output. prune_paths stays literal for the case guard; find's -path
+  # arguments need glob escaping so a bracketed destination cannot prune a
+  # sibling whose name merely matches the wildcard pattern.
   for c in "${HOME_CACHE_PATHS[@]}"; do
     prune_paths+=("$HOME_ABS/$c")
     (( ${#expr[@]} )) && expr+=(-o )
-    expr+=(-path "$HOME_ABS/$c")
+    pattern="$(_find_escape "$HOME_ABS/$c")"
+    expr+=(-path "$pattern")
   done
   if (( DEST_INSIDE_HOME )); then
-    expr+=(-o -path "$DEST_ABS")
+    pattern="$(_find_escape "$DEST_ABS")"
+    expr+=(-o -path "$pattern")
     prune_paths+=("$DEST_ABS")
   fi
 
@@ -949,10 +1003,12 @@ find_home_repos() {
 # missing objects. Cloning the bundle into a throwaway bare repo is the real
 # check — the clone's fetch traverses every referenced object, so a bundle that
 # cannot stand on its own fails here instead of being blessed as a restore
-# point.
+# point. The clone can be as large as the repository, so a backup keeps it in
+# the destination-owned scratch directory rather than filling system tmp;
+# standalone --verify has no WORK_TMP and retains the TMPDIR fallback.
 _bundle_restores() {
   local bundle="$1" tmp
-  tmp="$(mktemp -d "${TMPDIR:-/tmp}/shippi-bundle.XXXXXX")" || return 1
+  tmp="$(mktemp -d "${WORK_TMP:-${TMPDIR:-/tmp}}/shippi-bundle.XXXXXX")" || return 1
   if git clone -q --bare -- "$bundle" "$tmp/repo" >/dev/null 2>&1; then
     rm -rf -- "$tmp"
     return 0
@@ -964,7 +1020,7 @@ _bundle_restores() {
 repos_component() {
   local outdir="$SNAP_DIR/repos"
   local -a repos=() rels=() bundles=()
-  local repo rel bundle branch head dirty failed=0 i j
+  local repo rel bundle branch head dirty history failed=0 i j
 
   if ! mkdir -p -- "$outdir" 2>/dev/null; then
     status_fail repos "could not create $outdir"
@@ -1021,6 +1077,19 @@ repos_component() {
     if [[ $(git -C "$repo" rev-parse --is-shallow-repository 2>/dev/null) == true ]]; then
       failed=1
       printf 'path: %s\n  bundle: FAILED shallow repository (cannot produce a standalone bundle)\n\n' "$rel" >>"$outdir/repos.txt"
+      continue
+    fi
+
+    # An unborn HEAD with no refs is a valid empty repository, not a backup
+    # failure: git cannot bundle history that does not exist. A read error is
+    # different and must stay FAILED rather than being mistaken for emptiness.
+    if ! history="$(git -C "$repo" rev-list --all --max-count=1 2>>"$WORK_TMP/repos.log")"; then
+      failed=1
+      printf 'path: %s\n  bundle: FAILED to read refs\n\n' "$rel" >>"$outdir/repos.txt"
+      continue
+    fi
+    if [[ -z $history ]]; then
+      printf 'path: %s\n  bundle: skipped (no commits)\n\n' "$rel" >>"$outdir/repos.txt"
       continue
     fi
 
@@ -1209,12 +1278,36 @@ write_manifest() {
 write_checksums() {
   local snap="$SNAP_DIR"
   local tmp="$WORK_TMP/CHECKSUMS.sha256"
-  local f
+  local list="$WORK_TMP/artifact-list"
+  local sorted="$WORK_TMP/artifact-list.sorted"
+  local d f rc=0
   local -a rel=()
+
+  # An absent component directory means that component was skipped. A find
+  # failure for a directory that exists must not publish a partial checksum
+  # list, so enumerate each one separately and check every status.
+  : >"$list" || {
+    err "could not create the artifact list"
+    return 1
+  }
+  for d in "$snap/docker" "$snap/repos" "$snap/system"; do
+    [[ -d $d ]] || continue
+    if ! find "$d" -type f -print0 >>"$list"; then
+      err "could not enumerate artifacts under $d"
+      rc=1
+    fi
+  done
+  if (( rc )); then
+    return 1
+  fi
+  if ! sort -z "$list" >"$sorted"; then
+    err "could not sort the artifact list"
+    return 1
+  fi
 
   while IFS= read -r -d '' f; do
     rel+=("${f#"$snap"/}")
-  done < <(find "$snap/docker" "$snap/repos" "$snap/system" -type f -print0 2>/dev/null | sort -z)
+  done <"$sorted"
   rel+=("MANIFEST.txt")
 
   {
@@ -1235,30 +1328,38 @@ write_checksums() {
 prune_snapshots() {
   local keep="$1" hostdir="$2"
   local -a snaps=()
-  local i
+  local snap completed=0
 
   (( keep == 0 )) && return 0
   mapfile -t snaps < <(list_snapshots_desc "$hostdir")
-  (( ${#snaps[@]} <= keep )) && return 0
 
-  for (( i = keep; i < ${#snaps[@]}; i++ )); do
+  for snap in "${snaps[@]}"; do
+    # Only completed snapshots consume retention slots. Incomplete snapshots
+    # are not restore points or reuse sources, so remove them rather than let
+    # one displace the newest completed snapshot that still holds older data.
+    if [[ -f "$snap/.shippi-complete" ]]; then
+      completed=$((completed + 1))
+      (( completed > keep )) || continue
+    fi
+
     # Never delete the snapshot this run just made, even if the clock moved
-    # backwards and its timestamp is not in the top N.
-    if [[ "${snaps[i]}" == "$SNAP_DIR" ]]; then
+    # backwards and its timestamp is not in the top N. It still consumed a
+    # completed retention slot above when its completion marker is present.
+    if [[ "$snap" == "$SNAP_DIR" ]]; then
       continue
     fi
-    case "${snaps[i]}" in
+    case "$snap" in
       "$BACKUP_ROOT"/*)
         # Re-check the marker immediately before deleting: a directory that
         # is not ours must survive even if it appeared in the list.
-        if [[ -f "${snaps[i]}/.shippi-snapshot" ]]; then
-          if ! rm -rf -- "${snaps[i]}"; then
-            warn "could not remove old snapshot ${snaps[i]}"
+        if [[ -f "$snap/.shippi-snapshot" ]]; then
+          if ! rm -rf -- "$snap"; then
+            warn "could not remove old snapshot $snap"
           fi
         fi
         ;;
       *)
-        warn "refusing to remove ${snaps[i]}: outside $BACKUP_ROOT"
+        warn "refusing to remove $snap: outside $BACKUP_ROOT"
         ;;
     esac
   done
@@ -1268,16 +1369,13 @@ prune_snapshots() {
 set_latest() {
   local hostdir="$1" name="$2"
   # A regular entry at the latest path is user-owned data, not the backup's
-  # pointer: it must be preserved, and the caller needs to know it was not
-  # repointed, so return 1 rather than pretending the publish happened.
+  # pointer: preserve it without treating that choice as a failed link update.
+  # The distinct status lets the caller skip publication and pruning while
+  # keeping the run itself successful.
   if [[ -e "$hostdir/latest" && ! -L "$hostdir/latest" ]]; then
-    warn "$hostdir/latest exists and is not a symlink; leaving it alone"
-    return 1
+    return 2
   fi
-  ln -sfn -- "$name" "$hostdir/latest" || {
-    warn "could not update $hostdir/latest"
-    return 1
-  }
+  ln -sfn -- "$name" "$hostdir/latest" || return 1
   return 0
 }
 
@@ -1374,45 +1472,32 @@ select_prev_snapshot() {
 acquire_lock() {
   local lockfile="$1"
   # flock releases automatically when this process exits, so a killed run cannot
-  # leave the host directory locked. It ships with util-linux; where it is
-  # missing, fall back to an atomic mkdir lock with PID-based stale takeover.
-  if command -v flock >/dev/null 2>&1; then
-    # exec {var}> keeps the descriptor close-on-exec, so rsync/git/docker never
-    # inherit it, and it never collides with a small fd those tools reuse.
-    exec {LOCK_FD}>"$lockfile" || return 1
-    if ! flock -n "$LOCK_FD"; then
-      err "another backup is already running for this host ($lockfile is locked)"
-      exec {LOCK_FD}>&-
-      LOCK_FD=""
-      return 1
-    fi
-    return 0
-  fi
-  _acquire_mkdir_lock "${lockfile}.d"
-}
-
-_acquire_mkdir_lock() {
-  local lockdir="$1" pid
-  if mkdir -- "$lockdir" 2>/dev/null; then
-    LOCK_DIR="$lockdir"
-    printf '%s\n' "$$" >"$lockdir/pid" 2>/dev/null || true
-    return 0
-  fi
-  # Held. Only a dead holder may be taken over: a same-host, same-user PID that
-  # no longer exists means the previous run crashed (mkdir locks do not release
-  # on exit). PID reuse is the residual race here; the flock path has none.
-  pid="$(cat "$lockdir/pid" 2>/dev/null)" || pid=""
-  if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
-    err "another backup is already running for this host ($lockdir is locked)"
+  # leave the host directory locked. Require it instead of falling back to
+  # mkdir: a new lock whose PID file has not been written looks stale, so stale
+  # takeover could remove a live holder's lock and allow overlapping writers.
+  if ! command -v flock >/dev/null 2>&1; then
+    err "flock is required for safe backup locking; install util-linux"
     return 1
   fi
-  rm -rf -- "$lockdir"
-  if ! mkdir -- "$lockdir" 2>/dev/null; then
-    err "another backup is already running for this host ($lockdir is locked)"
+  # Opening precedes locking, so > could truncate through a planted symlink.
+  # Refuse an existing link and use <> to create a missing lock without
+  # truncating an existing file.
+  if [[ -L $lockfile ]]; then
+    err "refusing lock file $lockfile: it is a symlink"
     return 1
   fi
-  LOCK_DIR="$lockdir"
-  printf '%s\n' "$$" >"$lockdir/pid" 2>/dev/null || true
+  # exec {var}<> keeps the descriptor close-on-exec, so rsync/git/docker never
+  # inherit it, and it never collides with a small fd those tools reuse.
+  exec {LOCK_FD}<>"$lockfile" || {
+    err "could not open lock file $lockfile"
+    return 1
+  }
+  if ! flock -n "$LOCK_FD"; then
+    err "another backup is already running for this host ($lockfile is locked)"
+    exec {LOCK_FD}>&-
+    LOCK_FD=""
+    return 1
+  fi
   return 0
 }
 
@@ -1461,33 +1546,27 @@ run_backup() {
   [[ -n $HOST_NAME ]] || HOST_NAME="unknown-host"
   HOST_DIR="$BACKUP_ROOT/$HOST_NAME"
 
-  # A symlink under the destination can redirect the whole backup elsewhere
-  # (for example <dest>/shippi-backup -> $HOME/backups, which rsync would then
-  # copy into itself as the snapshot grows). DEST_ABS is already resolved, so
-  # every existing component below it must still resolve inside it. Missing
-  # components are fine: realpath -m resolves only the ones that exist.
+  # DEST_ABS is already resolved, so the backup root and host directory must
+  # resolve to themselves. Any difference means an existing component is a
+  # symlink that would redirect snapshots, the lock or publication outside the
+  # promised <dest>/shippi-backup tree, even if its target stays on the same
+  # mount. Missing components are fine: realpath -m resolves only what exists.
   backup_root_real="$(realpath -m -- "$BACKUP_ROOT")" || {
     err "could not resolve $BACKUP_ROOT"
     exit 2
   }
-  case "$backup_root_real" in
-    "$DEST_ABS"|"$DEST_ABS"/*) ;;
-    *)
-      err "$BACKUP_ROOT resolves to $backup_root_real, outside $DEST_ABS"
-      exit 2
-      ;;
-  esac
+  if [[ $backup_root_real != "$BACKUP_ROOT" ]]; then
+    err "$BACKUP_ROOT resolves to $backup_root_real via a symlink; refusing"
+    exit 2
+  fi
   host_dir_real="$(realpath -m -- "$HOST_DIR")" || {
     err "could not resolve $HOST_DIR"
     exit 2
   }
-  case "$host_dir_real" in
-    "$DEST_ABS"|"$DEST_ABS"/*) ;;
-    *)
-      err "$HOST_DIR resolves to $host_dir_real, outside $DEST_ABS"
-      exit 2
-      ;;
-  esac
+  if [[ $host_dir_real != "$HOST_DIR" ]]; then
+    err "$HOST_DIR resolves to $host_dir_real via a symlink; refusing"
+    exit 2
+  fi
 
   ts="$(date "+$SNAP_TS_FORMAT")"
   SNAP_NAME="${LABEL:+$LABEL-}$ts"
@@ -1599,15 +1678,25 @@ run_backup() {
   # latest must not point at a snapshot with a FAILED component: the restore
   # runbook tells users never to restore from one, so a half-good snapshot must
   # not become the default. Only a clean run repoints it. It is repointed
-  # before pruning so that pruning never removes the snapshot latest points at,
-  # and a latest path that cannot be repointed (a user-owned regular entry we
-  # must not overwrite, or a failed link) is reported as not published.
-  local published=0
+  # before pruning so that pruning never removes the snapshot latest points at.
+  # A user-owned regular entry is preserved without failing the run; a real
+  # link failure means publication failed and the run must exit non-zero.
+  local published=0 latest_rc=0
   if (( failed == 0 )); then
-    if set_latest "$HOST_DIR" "$SNAP_NAME"; then
-      say "latest:   $HOST_DIR/latest -> $SNAP_NAME"
-      published=1
-    fi
+    set_latest "$HOST_DIR" "$SNAP_NAME" || latest_rc=$?
+    case "$latest_rc" in
+      0)
+        say "latest:   $HOST_DIR/latest -> $SNAP_NAME"
+        published=1
+        ;;
+      2)
+        warn "$HOST_DIR/latest exists and is not a symlink; leaving the user-owned entry alone and not repointing latest"
+        ;;
+      *)
+        warn "could not update $HOST_DIR/latest"
+        failed=1
+        ;;
+    esac
   fi
 
   # Prune only after a clean run that published latest first. A partial
