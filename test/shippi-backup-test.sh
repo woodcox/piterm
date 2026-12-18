@@ -2504,6 +2504,50 @@ EOF
   fi
 }
 
+test_changed_content_same_size_and_mtime_not_hardlinked() {
+  local hh="$ROOT/checksumhome" d="$ROOT/checksumdest" out rc s1 s2
+  mkdir -p "$hh/work"
+  printf 'aaaa\n' >"$hh/work/file.txt"
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$hh" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        first backup exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s1="$(snapshot_of "$d")"
+
+  local mtime_ref="$ROOT/checksum-mtime-ref" size1 mtime1
+  touch -r "$hh/work/file.txt" "$mtime_ref"
+  size1="$(stat -c %s "$hh/work/file.txt")"
+  mtime1="$(stat -c %y "$hh/work/file.txt")"
+  printf 'bbbb\n' >"$hh/work/file.txt"
+  touch -r "$mtime_ref" "$hh/work/file.txt"
+  [[ $(stat -c %s "$hh/work/file.txt") == "$size1" &&
+     $(stat -c %y "$hh/work/file.txt") == "$mtime1" ]] || {
+    printf '        fixture did not preserve size and mtime\n'
+    return 1
+  }
+
+  sleep 1
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$hh" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        second backup exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s2="$(snapshot_of "$d")"
+  [[ $(cat "$s2/home/work/file.txt") == "bbbb" ]] || {
+    printf '        stale content was reused for a same-size same-mtime change\n'
+    return 1
+  }
+  [[ $(stat -c %i "$s1/home/work/file.txt") != "$(stat -c %i "$s2/home/work/file.txt")" ]] || {
+    printf '        changed file was hardlinked from the previous snapshot\n'
+    return 1
+  }
+}
 
 
 
@@ -2764,6 +2808,7 @@ printf '\nreview follow-ups\n'
 t '--prune strips leading zeros before range check'   test_prune_leading_zeros
 t 'a symlink to a newline destination is refused'      test_symlink_to_newline_destination_is_refused
 t 'a candidate mount with a tab is skipped'            test_candidate_mount_with_tab_is_skipped
+t 'same-size same-mtime changes are not hardlinked'    test_changed_content_same_size_and_mtime_not_hardlinked
 t 'prune enumeration failure exits 1 and keeps snapshots' test_prune_enumeration_failure_exits_1
 t 'prune deletion failure retires the victim first'    test_prune_deletion_failure_retires_snapshot
 

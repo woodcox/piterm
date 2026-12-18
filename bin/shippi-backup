@@ -672,7 +672,11 @@ home_component() {
     return 1
   }
 
-  local -a base=(rsync -aHAX --numeric-ids --delete --partial --exclude-from="$exclude")
+  # --checksum makes rsync read and compare file contents rather than trusting
+  # size plus mtime, so a file changed without either changing cannot be
+  # hardlinked from the previous snapshot with its stale bytes. It also applies
+  # to the verification dry-run, which compares source bytes against the copy.
+  local -a base=(rsync -aHAX --numeric-ids --delete --partial --checksum --exclude-from="$exclude")
   local -a copy_args=("${base[@]}" --stats)
   local -a verify_args=("${base[@]}" --dry-run --itemize-changes --link-dest="$dest")
 
