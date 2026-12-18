@@ -2804,7 +2804,81 @@ SHIM
   }
 }
 
+test_verify_strict_rejects_malformed_checksums() {
+  local snap="$ROOT/strict-snap" out rc hash
+  mkdir -p "$snap/system"
+  printf 'data\n' >"$snap/system/host.txt"
+  hash="$(sha256sum "$snap/system/host.txt" | awk '{print $1}')"
+  {
+    printf '%s  system/host.txt\n' "$hash"
+    printf 'this-is-not-a-valid-checksum-line\n'
+  } >"$snap/CHECKSUMS.sha256"
 
+  out="$(run_backup --verify "$snap" 2>&1)"; rc=$?
+  [[ $rc -eq 1 ]] || {
+    printf '        --verify with a malformed checksum line exited %s, expected 1:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ $out != *"0 failed"* ]] || {
+    printf '        --verify reported success despite the malformed line:\n%s\n' "$out"
+    return 1
+  }
+}
+
+test_verify_fails_when_bundle_enumeration_fails() {
+  local snap="$ROOT/verifyenum" fbin="$ROOT/verifyenumfind"
+  local snap2="$ROOT/verifynorepos" real_find out rc hash
+  mkdir -p "$snap/system" "$snap/repos"
+  printf 'data\n' >"$snap/system/host.txt"
+  hash="$(sha256sum "$snap/system/host.txt" | awk '{print $1}')"
+  printf '%s  system/host.txt\n' "$hash" >"$snap/CHECKSUMS.sha256"
+
+  real_find="$(command -v find)" || return 1
+  mkdir -p "$fbin"
+  cat >"$fbin/find" <<'SHIM'
+#!/usr/bin/env bash
+set -u
+for a in "$@"; do
+  if [[ $a == "$FAIL_REPOS" ]]; then
+    printf 'injected repos enumeration failure\n' >&2
+    exit 1
+  fi
+done
+exec "$REAL_FIND" "$@"
+SHIM
+  chmod +x "$fbin/find"
+
+  out="$(env PATH="$fbin:$PATH" REAL_FIND="$real_find" FAIL_REPOS="$snap/repos" \
+    bash "$SCRIPT" --verify "$snap" 2>&1)"; rc=$?
+  [[ $rc -eq 1 ]] || {
+    printf '        --verify with failed bundle enumeration exited %s, expected 1:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ $out == *"FAILED to enumerate bundles"* ]] || {
+    printf '        the bundle enumeration failure was not reported:\n%s\n' "$out"
+    return 1
+  }
+  [[ $out != *"no bundles to verify"* ]] || {
+    printf '        an enumeration failure looked like an empty walk:\n%s\n' "$out"
+    return 1
+  }
+
+  mkdir -p "$snap2/system"
+  printf 'data\n' >"$snap2/system/host.txt"
+  hash="$(sha256sum "$snap2/system/host.txt" | awk '{print $1}')"
+  printf '%s  system/host.txt\n' "$hash" >"$snap2/CHECKSUMS.sha256"
+  out="$(run_backup --verify "$snap2" 2>&1)"; rc=$?
+  [[ $rc -eq 0 && $out == *"no bundles to verify"* ]] || {
+    printf '        an absent repos/ directory no longer verifies as no bundles:\n%s\n' "$out"
+    return 1
+  }
+  mkdir -p "$snap2/repos"
+  out="$(run_backup --verify "$snap2" 2>&1)"; rc=$?
+  [[ $rc -eq 0 && $out == *"no bundles to verify"* ]] || {
+    printf '        an empty repos/ directory no longer verifies as no bundles:\n%s\n' "$out"
+    return 1
+  }
+}
 
 test_prune_enumeration_failure_exits_1() {
   local d="$ROOT/pruneenumdest" fbin="$ROOT/pruneenumfind" real_find
@@ -3064,6 +3138,8 @@ t 'volume identity comes from saved metadata'          test_volume_identity_uses
 t 'bare git repositories are discovered and bundled'   test_bare_repository_is_discovered
 t 'bundle creation sets GIT_NO_LAZY_FETCH=1'           test_bundle_create_blocks_lazy_fetch
 t 'missing objects are reported as a repo failure'     test_missing_objects_are_reported_as_failure
+t '--verify --strict fails on malformed checksums'      test_verify_strict_rejects_malformed_checksums
+t '--verify fails when bundle enumeration fails'        test_verify_fails_when_bundle_enumeration_fails
 t 'prune enumeration failure exits 1 and keeps snapshots' test_prune_enumeration_failure_exits_1
 t 'prune deletion failure retires the victim first'    test_prune_deletion_failure_retires_snapshot
 

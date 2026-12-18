@@ -1575,6 +1575,7 @@ verify_snapshot() {
   local dir="${1%/}"
   local hash_out hash_rc=0 ok=0 bad=0 bundle
   local bundles=()
+  local bundle_list bundle_enum_failed=0
 
   if [[ -z $dir || ! -d $dir ]]; then
     err "not a snapshot directory: $dir"
@@ -1592,7 +1593,10 @@ verify_snapshot() {
     exit 1
   fi
 
-  hash_out="$( cd "$dir" && sha256sum -c CHECKSUMS.sha256 2>&1 )" || hash_rc=$?
+  # --strict makes GNU sha256sum fail on malformed lines instead of warning and
+  # verifying only the records it could parse, which would bless a snapshot
+  # whose damaged checksum record names an unverified artifact.
+  hash_out="$( cd "$dir" && sha256sum --strict -c CHECKSUMS.sha256 2>&1 )" || hash_rc=$?
   printf '%s\n' "$hash_out"
 
   ok="$(printf '%s\n' "$hash_out" | grep -c ': OK$' || true)"
@@ -1604,7 +1608,23 @@ verify_snapshot() {
   # `**` skips dot-directories: a repo under work/.private is invisible to the
   # glob even with globstar, so its bundle would never be verified. find does
   # not special-case leading dots, so enumerate the bundles with it instead.
-  mapfile -d '' -t bundles < <(find "$dir/repos" -type f -name '*.bundle' -print0 2>/dev/null)
+  # Check find's own status: an unreadable repos/ directory must fail
+  # verification rather than look like an empty successful walk.
+  if [[ -d "$dir/repos" ]]; then
+    if ! bundle_list="$(mktemp "${WORK_TMP:-${TMPDIR:-/tmp}}/shippi-bundles.XXXXXX" 2>/dev/null)"; then
+      printf 'repos: FAILED to create bundle listing\n'
+      bad=$((bad + 1))
+      bundle_enum_failed=1
+    elif ! find "$dir/repos" -type f -name '*.bundle' -print0 >"$bundle_list" 2>/dev/null; then
+      printf 'repos: FAILED to enumerate bundles\n'
+      bad=$((bad + 1))
+      bundle_enum_failed=1
+      rm -f -- "$bundle_list" || true
+    else
+      mapfile -d '' -t bundles <"$bundle_list"
+      rm -f -- "$bundle_list" || true
+    fi
+  fi
 
   if (( ${#bundles[@]} )); then
     for bundle in "${bundles[@]}"; do
@@ -1619,7 +1639,7 @@ verify_snapshot() {
         bad=$((bad + 1))
       fi
     done
-  else
+  elif (( bundle_enum_failed == 0 )); then
     printf 'repos: no bundles to verify\n'
   fi
 
