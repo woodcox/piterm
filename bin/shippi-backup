@@ -241,6 +241,15 @@ parse_args() {
     usage >&2
     exit 2
   }
+  # Leading zeros do not change the value, so judge the limit on the canonical
+  # digits: `--prune 00000000000000000001` is 1, not an oversized 20-digit
+  # number. Keep a single 0 for an all-zero input.
+  local leading_zeros
+  leading_zeros="${KEEP%%[!0]*}"
+  if [[ -n $leading_zeros ]]; then
+    KEEP="${KEEP#"$leading_zeros"}"
+    [[ -n $KEEP ]] || KEEP="0"
+  fi
   # Bash arithmetic is signed 64-bit, so a value past 9223372036854775807
   # wraps instead of erroring: --prune 18446744073709551617 (2^64+1) comes
   # back as 1 and the prune loop would delete the wrong snapshots. Reject it
@@ -340,6 +349,21 @@ nearest_existing() {
   printf '%s\n' "$p"
 }
 
+# Resolve a path without command substitution: `$(...)` strips every trailing
+# newline, so a symlink whose target ends in a newline would be validated under
+# the stripped name and then written under the real one. `realpath -z` ends the
+# path with NUL; `read -d ''` consumes that delimiter and leaves every byte of
+# the path itself intact.
+_canonical_path() {
+  local input="$1" value=""
+  local -n _canonical_out="$2"
+  if ! IFS= read -r -d '' value < <(realpath -m -z -- "$input"); then
+    return 1
+  fi
+  _canonical_out="$value"
+  return 0
+}
+
 dir_bytes() {
   local dir="$1" b
   if [[ ! -d $dir ]]; then
@@ -354,10 +378,18 @@ dir_bytes() {
 # Candidate drives come from the live mount table, not from a guess about
 # /media. Empty output is a valid answer.
 list_candidates() {
+  local mounts="${1:-/proc/mounts}"
   local dev mnt fstype rest free
   local -a rows=()
   while read -r dev mnt fstype rest; do
     mnt="$(decode_mount_field "$mnt")"
+    # Candidate rows are tab/newline delimited and the picker splits the path
+    # with `cut -f1`, so a mount point containing either delimiter would be
+    # truncated before validation. Skip it instead of offering a wrong path.
+    if [[ $mnt == *$'\t'* || $mnt == *$'\n'* || $mnt == *$'\r'* ]]; then
+      warn "ignoring mount point with a tab or newline in its path"
+      continue
+    fi
     case "$fstype" in
       ext4|ext2|ext3|ntfs|ntfs3|xfs|btrfs|f2fs) ;;
       *) continue ;;
@@ -369,7 +401,7 @@ list_candidates() {
     esac
     free="$(free_bytes "$mnt")" || continue
     rows+=("$(printf '%s\t%s\t%s' "$mnt" "$fstype" "$free")")
-  done < /proc/mounts
+  done < "$mounts"
   if (( ${#rows[@]} )); then
     printf '%s\n' "${rows[@]}" | sort
   fi
@@ -451,17 +483,18 @@ validate_destination() {
     return 1
   fi
 
-  DEST_ABS="$(realpath -m -- "$dest")" || {
+  _canonical_path "$dest" DEST_ABS || {
     err "could not resolve destination: $dest"
     return 1
   }
-  # realpath -m preserves an *embedded* newline, so a symlinked component can
-  # inject one that was not present in the argument checked above.
+  # A symlinked component can resolve to a path with an embedded or trailing
+  # newline that was not present in the argument checked above; the NUL-framed
+  # read above preserves a trailing one so this check sees it.
   if [[ $DEST_ABS == *$'\n'* || $DEST_ABS == *$'\r'* ]]; then
     err "refusing destination $DEST_ABS: path contains a newline or carriage return"
     return 1
   fi
-  HOME_ABS="$(realpath -m -- "$HOME")" || {
+  _canonical_path "$HOME" HOME_ABS || {
     err "could not resolve \$HOME: $HOME"
     return 1
   }
@@ -1599,7 +1632,7 @@ run_backup() {
   # symlink that would redirect snapshots, the lock or publication outside the
   # promised <dest>/shippi-backup tree, even if its target stays on the same
   # mount. Missing components are fine: realpath -m resolves only what exists.
-  backup_root_real="$(realpath -m -- "$BACKUP_ROOT")" || {
+  _canonical_path "$BACKUP_ROOT" backup_root_real || {
     err "could not resolve $BACKUP_ROOT"
     exit 2
   }
@@ -1607,7 +1640,7 @@ run_backup() {
     err "$BACKUP_ROOT resolves to $backup_root_real via a symlink; refusing"
     exit 2
   fi
-  host_dir_real="$(realpath -m -- "$HOST_DIR")" || {
+  _canonical_path "$HOST_DIR" host_dir_real || {
     err "could not resolve $HOST_DIR"
     exit 2
   }

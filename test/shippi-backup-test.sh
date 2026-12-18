@@ -2428,6 +2428,92 @@ test_shallow_repo_bundle_is_flagged_failed() {
 
 # ---------------------------------------------------------------------------
 
+test_prune_leading_zeros() {
+  local d="$ROOT/zerodest" out rc
+  out="$(run_backup --dest "$d" --allow-unmounted --yes --dry-run --prune 00000000000000000001 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        --prune with leading zeros exited %s, expected 0:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ $out == *"prune       : 1 ("* ]] || {
+    printf '        leading zeros were not parsed as the value 1:\n%s\n' "$out"
+    return 1
+  }
+  out="$(run_backup --dest "$d" --allow-unmounted --yes --dry-run --prune 00000000000000000000 2>&1)"; rc=$?
+  [[ $rc -eq 0 && $out == *"prune       : 0 ("* ]] || {
+    printf '        an all-zero --prune exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  out="$(env -u SHIPPI_BACKUP_DEST -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR \
+    -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
+    -u GIT_PREFIX HOME="$TEST_HOME" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    SHIPPI_BACKUP_KEEP=00000000000000000001 \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes --dry-run </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 && $out == *"prune       : 1 ("* ]] || {
+    printf '        SHIPPI_BACKUP_KEEP with leading zeros exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ ! -e $d ]] || {
+    printf '        a dry run wrote the destination\n'
+    return 1
+  }
+}
+
+test_symlink_to_newline_destination_is_refused() {
+  local real="$ROOT/link-nl-real"$'\n' stripped="$ROOT/link-nl-real"
+  local alias="$ROOT/link-nl-alias" out rc
+  mkdir -p "$real"
+  ln -s -- "$real" "$alias"
+
+  out="$(run_backup --dest "$alias" --allow-unmounted --yes --dry-run 2>&1)"; rc=$?
+  [[ $rc -eq 2 ]] || {
+    printf '        a symlink resolving to a newline path exited %s, expected 2:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ $out == *"newline"* ]] || {
+    printf '        the refusal did not mention the newline:\n%s\n' "$out"
+    return 1
+  }
+  [[ ! -e $stripped ]] || {
+    printf '        the validation used the newline-stripped destination instead\n'
+    return 1
+  }
+}
+
+test_candidate_mount_with_tab_is_skipped() {
+  local mounts="$ROOT/fake-mounts" out
+  cat >"$mounts" <<'EOF'
+dev /mnt/good ext4 rw 0 0
+dev /mnt/tab\011name ext4 rw 0 0
+EOF
+  out="$(
+    trap - EXIT
+    set +eu
+    set +o pipefail
+    # shellcheck disable=SC1090
+    source "$SCRIPT" || exit 1
+    set +eu
+    set +o pipefail
+    free_bytes() { printf '1073741824\n'; }
+    list_candidates "$mounts" 2>/dev/null
+  )"
+  if [[ $out != $'/mnt/good\text4\t1073741824' ]]; then
+    printf '        a mount with a tab was offered or the good mount was lost: %q\n' "$out"
+    return 1
+  fi
+}
+
+
+
+
+
+
+
+
+
+
+# ---------------------------------------------------------------------------
+
 setup_fixture
 
 printf '\nargument handling\n'
@@ -2496,6 +2582,11 @@ t 'the target marker does not follow a symlink'        test_target_marker_does_n
 t 'a digest-only image ref is skipped'               test_digest_only_image_ref_is_skipped
 t 'an inherited GIT_DIR does not change the repo'    test_inherited_git_dir_does_not_redirect_bundles
 t '--yes without --dest exits 2 without prompting'   test_yes_without_dest_does_not_prompt
+
+printf '\nreview follow-ups\n'
+t '--prune strips leading zeros before range check'   test_prune_leading_zeros
+t 'a symlink to a newline destination is refused'      test_symlink_to_newline_destination_is_refused
+t 'a candidate mount with a tab is skipped'            test_candidate_mount_with_tab_is_skipped
 
 printf '\n%s passed, %s failed\n\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]] || exit 1
