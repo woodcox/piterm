@@ -99,9 +99,15 @@ One bad image does not lose the home snapshot.
   bundle at `repos/<relpath>.bundle` and is verified with `git bundle verify`
   while the repo is still on the box, then cloned into a disposable bare
   repository to check that it can stand alone. The clone catches missing
-  boundary objects that `git bundle verify` does not. Keeping the relative path
-  means `work/a/b` and `work/a__b` cannot collide; a pair of paths that would
-  still produce nested bundle paths fails the component instead of overwriting.
+  boundary objects that `git bundle verify` does not. Both working-tree
+  repositories (with a `.git` entry) and bare repositories (for example
+  `$HOME/project.git`) are discovered, using the same cache and destination
+  exclusions. Bundle creation runs with `GIT_NO_LAZY_FETCH=1` so a partial
+  clone missing objects is reported as a failed repository instead of lazily
+  fetching objects into the source repository in `$HOME`; fetch or backfill
+  the missing objects before backing it up. Keeping the relative path means
+  `work/a/b` and `work/a__b` cannot collide; a pair of paths that would still
+  produce nested bundle paths fails the component instead of overwriting.
   Uncommitted changes are counted in `repos.txt`.
 - **System context.** Hostname, OS release, dpkg selections, enabled systemd
   units, crontab, fstab, block devices and disk usage. All read-only.
@@ -113,9 +119,13 @@ One bad image does not lose the home snapshot.
   container to read `/var/lib/docker`. Add `--with-volumes` to export each
   volume as `docker/volumes/<volume>.tar.gz`; the helper image is
   `alpine:3` by default and can be changed with
-  `SHIPPI_BACKUP_HELPER_IMAGE`. A volume export failure is a warning in
-  `MANIFEST.txt`, not a failed run, because the rest of the backup is still
-  useful without it.
+  `SHIPPI_BACKUP_HELPER_IMAGE`. The helper mounts the volume read-only with
+  copy-up disabled (`volume-nocopy`), so files from the helper image can never
+  be copied into an empty source volume and archived as user data. Volume
+  identity is compared against the same inspect result that supplies
+  `volumes.json`, and a volume replaced during export is rejected. A volume
+  export failure is a warning in `MANIFEST.txt`, not a failed run, because the
+  rest of the backup is still useful without it.
 - **Secrets in `$HOME` are copied in the clear.** SSH keys, tokens in
   dotfiles, `.env` files, browser profiles and anything else under `$HOME` are
   in `home/` exactly as they are on the box. There is no encryption, no
@@ -146,9 +156,15 @@ One bad image does not lose the home snapshot.
 The first run is a full copy and costs roughly the size of `$HOME` plus the
 images. Later runs use `rsync --link-dest` against the previous snapshot of the
 same host: a file whose content and metadata did not change is hardlinked into
-the new snapshot instead of copied. Docker images whose archive name (image ID
-plus tag-set and platform-set hash) is present in the previous *completed*
-snapshot are hardlinked too, so an unchanged 4 GiB image set is not rewritten. A snapshot
+the new snapshot instead of copied. `rsync` compares file contents with
+`--checksum` instead of trusting size and mtime, so a file whose bytes changed
+while size and mtime stayed the same is copied rather than hardlinked with its
+stale previous bytes. The tradeoff is extra read I/O: computing checksums reads
+both the source file and its previous copy for every file, in addition to the
+copy and the post-copy verification pass, where the old quick check only read
+metadata. Docker images whose archive name (image ID plus tag-set and
+platform-set hash) is present in the previous *completed* snapshot are
+hardlinked too, so an unchanged 4 GiB image set is not rewritten. A snapshot
 without `.shippi-complete` is never a reuse source: its archives and home
 mirror may be partial. Reuse (both `rsync --link-dest` and the Docker archive
 hardlinks) skips an incomplete snapshot and falls back to the newest completed
@@ -160,13 +176,19 @@ Snapshots are never overwritten. Two runs in the same second would collide, so
 the second refuses and writes nothing. `--prune N` keeps the N newest completed
 snapshots for this host and deletes older completed ones. Incomplete snapshots
 do not count toward N and are removed during pruning: they are neither valid
-restore points nor reuse sources. `latest` points at the newest snapshot that
-completed; a run with a `FAILED` component leaves it on the previous clean
-snapshot. Such a run does not prune at all either: the older snapshots may
-still be the only complete copy, and deleting them next to a partial one is how
-a backup becomes data loss. A failed `latest` link update also fails the run;
-a user-owned non-symlink entry at that path is preserved without failing the
-run, but publication and pruning are skipped.
+restore points nor reuse sources. Before removing a victim's contents, pruning
+retires it by renaming it to a `.shippi-retiring-*` name outside the eligible
+snapshot namespace, so an interrupted deletion cannot leave a damaged directory
+that counts as a retained completed snapshot; the next prune retries removing
+retired directories. If pruning cannot enumerate snapshots or remove a victim,
+the run keeps the newly published `latest` and completed snapshot but exits
+non-zero so the next run can retry retention. `latest` points at the newest
+snapshot that completed; a run with a `FAILED` component leaves it on the
+previous clean snapshot. Such a run does not prune at all either: the older
+snapshots may still be the only complete copy, and deleting them next to a
+partial one is how a backup becomes data loss. A failed `latest` link update
+also fails the run; a user-owned non-symlink entry at that path is preserved
+without failing the run, but publication and pruning are skipped.
 Directories without the `.shippi-snapshot` marker are never deleted, even if
 they sit inside the host directory, and the snapshot a run just created is
 never pruned away.
@@ -215,25 +237,29 @@ never pruned away.
 - With stdin not a TTY and no destination, the candidate list is printed to
   stderr and the command exits `2` instead of waiting for a prompt.
 
-Exit codes: `0` fully ok; `1` backup completed but a component or `latest`
-publication failed; `2` usage or destination error, nothing written.
+Exit codes: `0` fully ok; `1` backup completed but a component, `latest`
+publication or pruning failed; `2` usage or destination error, nothing written.
 
 ## Verify a snapshot
 
-`--verify <snapshot-dir>` re-runs `sha256sum -c CHECKSUMS.sha256` and checks
-each git bundle by cloning it into a disposable bare repository, so a bundle
-that cannot stand alone is reported `FAILED`. It prints a one-line verdict per
-artefact and exits `1` on any failed check. `CHECKSUMS.sha256` covers Docker
-archives, bundles, the system files and `MANIFEST.txt`, using paths relative to
-the snapshot directory.
+`--verify <snapshot-dir>` re-runs `sha256sum --strict -c CHECKSUMS.sha256` and
+checks each git bundle by cloning it into a disposable bare repository, so a
+bundle that cannot stand alone is reported `FAILED`. `--strict` makes a
+malformed checksum record fail verification instead of being skipped with only
+a warning. A `repos/` directory that exists but cannot be enumerated also fails
+verification rather than looking like an empty walk. It prints a one-line
+verdict per artefact and exits `1` on any failed check. `CHECKSUMS.sha256`
+covers Docker archives, bundles, the system files and `MANIFEST.txt`, using
+paths relative to the snapshot directory.
 
 The `home/` tree is deliberately not hashed. Walking every file a second time
 costs more than the backup itself, and it would only prove that the copy is
 consistent with itself. Instead, unless `--fast` is passed, the home component
-runs a second rsync pass in dry-run mode with `--itemize-changes` against the
-finished snapshot and `--link-dest` pointing at that same snapshot. Any
-itemized output means files did not land, and the component is marked
-`FAILED`. That is a scan, not a copy, so it is cheap.
+runs a second rsync pass in dry-run mode with `--itemize-changes`,
+`--checksum` and `--link-dest` pointing at that same snapshot. Any itemized
+output means files did not land, and the component is marked `FAILED`. That is
+a scan, not a copy, so it avoids writing but still reads file contents to
+compare checksums.
 
 `--fast` skips that second pass. It still produces a complete snapshot and
 checksums; it just trusts the first rsync.
@@ -242,28 +268,55 @@ checksums; it just trusts the first rsync.
 
 Restore with plain tools. `shippi-backup` itself is not needed on the restore
 machine; its `--verify` mode is only a convenience wrapper around
-`sha256sum -c` and a check that clones each bundle into a disposable bare
-repository. Everything below also works directly with `rsync`, `gzip`, `docker`
-and `git`.
+`sha256sum --strict -c` and a check that clones each bundle into a disposable
+bare repository. Everything below also works directly with `rsync`, `gzip`,
+`docker` and `git`.
 
-1. **Pick a snapshot** and verify it first. If the repo (or a copy of the
-   script) is available, `shippi-backup --verify` does both checks:
+1. **Prepare the restore host.** On a fresh minimal box, run `install.sh` first
+   so the tools the restore steps need (`rsync`, `git`, `gzip`, Docker, and
+   `shippi-backup` if you want to use `--verify`) are installed before any
+   restore command runs. The files under `system/` are a record, not an
+   installer: `system/dpkg-selections.txt` and `system/enabled-services.txt`
+   tell you what was installed and enabled, and `system/fstab.txt`,
+   `system/lsblk.txt` and `system/df.txt` help reconstruct mounts. Before any
+   Docker step below, confirm the chosen account can access the intended
+   daemon (`docker info` exits 0). `install.sh` makes non-sudo Docker access
+   optional, so if it was not enabled, fix the group/permissions or use an
+   account with access now rather than halfway through a restore.
+
+2. **Pick a snapshot, pin a stable copy, and verify it.** Choose a concrete
+   timestamped snapshot, not the `latest` symlink: a concurrent backup can
+   republish `latest` between steps, making later commands read a different
+   snapshot than the one verified. A concurrent run with `--prune` can also
+   retire the selected timestamped snapshot after verification, because the
+   host lock serializes backup writers but does not protect restore readers.
+   Copy the chosen snapshot out of `<dest>/shippi-backup/` first and verify and
+   use that stable copy for every later step:
 
    ```bash
-   snap=/media/user/USB/shippi-backup/box/2026-12-01T03-00-00
-   shippi-backup --verify "$snap"      # or: cd "$snap" && sha256sum -c CHECKSUMS.sha256
+   src=/media/user/USB/shippi-backup/box/2026-12-01T03-00-00
+   restore=/media/user/USB/shippi-backup-restore
+   mkdir -p "$restore"
+   cp -a "$src" "$restore/"
+   snap="$restore/${src##*/}"
+   shippi-backup --verify "$snap"      # or: cd "$snap" && sha256sum --strict -c CHECKSUMS.sha256
    cat "$snap/MANIFEST.txt"
    ```
+
+   If copying the snapshot out is not practical, coordinate a retention hold
+   instead: stop backups that use `--prune` for the full restore, resolve
+   `latest` to a concrete timestamp once, and keep that snapshot until every
+   restore step is complete.
 
    Do not restore from a snapshot whose checksums fail or whose manifest has
    a component you need marked `FAILED`.
 
-2. **Restore the home directory.** Log in as the target user (or boot a live
+3. **Restore the home directory.** Log in as the target user (or boot a live
    system and mount the old disk). From a shell that is not using the home
    directory you are about to overwrite:
 
-   First make sure the snapshot is **not inside the `$HOME` you are about to
-   overwrite**. `--dest "$HOME/backups"` is allowed, and in that case
+   First make sure the snapshot copy is **not inside the `$HOME` you are about
+   to overwrite**. `--dest "$HOME/backups"` is allowed, and in that case
    `--delete` sees the snapshot as an extra receiver directory and removes it
    along with the other backups while the copy runs. Move or copy the snapshot
    to another filesystem first; the drive it came from is the simplest place.
@@ -273,22 +326,31 @@ and `git`.
    ```
 
    If the snapshot cannot be moved, run the fallback **without `--delete`**:
-   the receiver keeps any directory that is not in the snapshot, so nothing on
-   the backup drive is at risk. Do not add `--delete` with an `--exclude`
-   here - `--exclude=/backups` protects only that one path, and a backup under
-   a custom destination such as `$HOME/archives` is a different subtree that
-   `--delete` would remove, taking the snapshot with it.
 
    ```bash
    rsync -aHAX --numeric-ids "$snap/home/" "$HOME/"
    ```
 
+   Omitting `--delete` only keeps paths that are absent from the snapshot; it
+   still overwrites any file that exists in both trees with the snapshot's
+   older copy. It does not preserve a newer target file at a path the snapshot
+   also contains. If the destination may hold newer work, restore into a
+   separate directory first and compare before copying (for example
+   `rsync -aHAX --numeric-ids "$snap/home/" /mnt/restore-home/`, then
+   `diff -ru` against `$HOME`), or preview an in-place merge with
+   `rsync -aHAX --numeric-ids --itemize-changes -n --delete "$snap/home/" "$HOME/"`
+   and review which existing files would be replaced or deleted before removing
+   `-n`. Do not add `--delete` with an `--exclude` here - `--exclude=/backups`
+   protects only that one path, and a backup under a custom destination such as
+   `$HOME/archives` is a different subtree that `--delete` would remove, taking
+   the snapshot with it.
+
    If restoring to a fresh user, create the user first, then run rsync as that
    user or fix ownership with `chown -R`. `--delete` makes the destination
-   match the snapshot; omit it if you are merging into a directory that has
-   newer files you want to keep.
+   match the snapshot; use the separate-directory restore or preview above
+   when merging into a directory with newer files you want to keep.
 
-3. **Load Docker images.** Every `docker/images/*.tar.gz` is a
+4. **Load Docker images.** Every `docker/images/*.tar.gz` is a
    `docker save` archive that was gzipped:
 
    ```bash
@@ -301,7 +363,7 @@ and `git`.
    real image
    name and tag travel inside the archive, so `docker load` restores them.
 
-4. **Re-create containers and volumes.** The metadata is JSON and text, not a
+5. **Re-create containers and volumes.** The metadata is JSON and text, not a
    compose file, so use it as the reference:
 
    ```bash
@@ -311,8 +373,17 @@ and `git`.
    cat "$snap/docker/network.txt"
    ```
 
-   Re-create named volumes with `docker volume create <name>`. If you backed up
-   volume contents with `--with-volumes`, restore each one before creating and
+   Re-create each named volume from its recorded driver and options in
+   `volumes.json`, not just the default local driver:
+
+   ```bash
+   docker volume create --driver <driver> --opt key=value <name>
+   ```
+
+   Adapt host-specific options (for example device paths or bind mounts) to the
+   restored box. For an ordinary volume using the default local driver with no
+   options, `docker volume create mydata` is enough. If you backed up volume
+   contents with `--with-volumes`, restore each one before creating and
    starting the container that uses it. The archive is streamed from the client,
    so this works with remote Docker daemons too:
 
@@ -320,7 +391,7 @@ and `git`.
    docker volume create mydata
    gzip -dc "$snap/docker/volumes/mydata.tar.gz" | \
      docker run --rm -i --network none \
-       -v mydata:/data \
+       --mount type=volume,source=mydata,target=/data,volume-nocopy \
        alpine:3 tar -xf - -C /data
    ```
 
@@ -329,15 +400,14 @@ and `git`.
    extraction, create it without starting it, then start it only after the volume
    restore succeeds.
 
-5. **Restore git repositories.** Step 2 already restored `$HOME`, including
+6. **Restore git repositories.** Step 3 already restored `$HOME`, including
    every repository working tree that was there, so the bundle is normally only
    needed for a repository that was *not* restored from `home/` (for example,
    restoring into a fresh account). Clone it into a new directory:
 
    ```bash
    cd "$HOME/work"
-   git clone /media/user/USB/shippi-backup/box/<ts>/repos/work/myrepo.bundle \
-     myrepo-from-backup
+   git clone "$snap/repos/work/myrepo.bundle" myrepo-from-backup
    cd myrepo-from-backup
    git remote set-url origin <the real remote>
    ```
@@ -348,13 +418,6 @@ and `git`.
    work back from the restored home tree if needed. `repos.txt` lists each
    repository's path, branch, HEAD and uncommitted-change count so you know what
    to look for.
-
-6. **Rebuild the system.** The files under `system/` are a record, not an
-   installer. Use `install.sh` on the fresh box, then restore home, images and
-   repositories. `system/dpkg-selections.txt` and
-   `system/enabled-services.txt` tell you what was installed and enabled;
-   `system/fstab.txt`, `system/lsblk.txt` and `system/df.txt` help reconstruct
-   mounts.
 
 7. **Verify after restoring.** Compare a few files against the snapshot,
    start the containers, and run whatever checks the services need. The
