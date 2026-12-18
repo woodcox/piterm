@@ -2672,8 +2672,137 @@ SHIM
   }
 }
 
+test_bare_repository_is_discovered() {
+  local hh="$ROOT/barehome" d="$ROOT/baredest" out rc s
+  mkdir -p "$hh/work" "$hh/.cache"
+  test_git clone -q --bare "$TEST_HOME/work/repo" "$hh/project.git" || return 1
+  test_git clone -q --bare "$TEST_HOME/work/repo" "$hh/work/plainbare" || return 1
+  test_git clone -q --bare "$TEST_HOME/work/repo" "$hh/.cache/cached.git" || return 1
 
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$hh" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        bare-repo backup exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s="$(snapshot_of "$d")"
+  [[ -s "$s/repos/project.git.bundle" ]] || {
+    printf '        bare repository at $HOME/project.git was not bundled\n'
+    return 1
+  }
+  [[ -s "$s/repos/work/plainbare.bundle" ]] || {
+    printf '        bare repository without a .git suffix was not bundled\n'
+    return 1
+  }
+  [[ ! -e "$s/repos/.cache" && ! -e "$s/repos/cached.git.bundle" ]] || {
+    printf '        a bare repository inside a cache directory was bundled\n'
+    return 1
+  }
+  grep -q '^path: project.git$' "$s/repos/repos.txt" || {
+    printf '        repos.txt does not list project.git\n'
+    return 1
+  }
+  test_git -C "$hh/project.git" bundle verify "$s/repos/project.git.bundle" \
+    >/dev/null 2>&1 || {
+    printf '        bare repository bundle does not verify\n'
+    return 1
+  }
+  grep -q '^  repos: ok$' "$s/MANIFEST.txt" || {
+    printf '        MANIFEST does not report repos as ok\n'
+    return 1
+  }
+}
 
+test_bundle_create_blocks_lazy_fetch() {
+  local hh="$ROOT/lazyhome" d="$ROOT/lazydest" gbin="$ROOT/lazygit"
+  local glog="$ROOT/lazygit.log" real_git out rc
+  mkdir -p "$hh/work/repo" "$gbin"
+  test_git -C "$hh/work/repo" init -q
+  test_git -C "$hh/work/repo" config user.email test@example.com
+  test_git -C "$hh/work/repo" config user.name Test
+  printf 'data\n' >"$hh/work/repo/file.txt"
+  test_git -C "$hh/work/repo" add file.txt
+  test_git -C "$hh/work/repo" commit -qm 'initial'
+
+  real_git="$(command -v git)" || return 1
+  cat >"$gbin/git" <<'SHIM'
+#!/usr/bin/env bash
+if [[ " $* " == *" bundle create "* ]]; then
+  printf '%s\n' "${GIT_NO_LAZY_FETCH:-unset}" >>"$BUNDLE_ENV_LOG"
+fi
+exec "$REAL_GIT" "$@"
+SHIM
+  chmod +x "$gbin/git"
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP -u GIT_NO_LAZY_FETCH \
+    HOME="$hh" PATH="$gbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    REAL_GIT="$real_git" BUNDLE_ENV_LOG="$glog" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        backup with bundle-create wrapper exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ -s $glog ]] || {
+    printf '        bundle create did not run\n'
+    return 1
+  }
+  [[ $(sort -u "$glog") == "1" ]] || {
+    printf '        bundle create ran without GIT_NO_LAZY_FETCH=1:\n%s\n' "$(cat "$glog")"
+    return 1
+  }
+}
+
+test_missing_objects_are_reported_as_failure() {
+  local hh="$ROOT/missinghome" d="$ROOT/missingdest" gbin="$ROOT/missinggit"
+  local real_git out rc s
+  mkdir -p "$hh/work/partial" "$gbin"
+  test_git -C "$hh/work/partial" init -q
+  test_git -C "$hh/work/partial" config user.email test@example.com
+  test_git -C "$hh/work/partial" config user.name Test
+  printf 'data\n' >"$hh/work/partial/file.txt"
+  test_git -C "$hh/work/partial" add file.txt
+  test_git -C "$hh/work/partial" commit -qm 'initial'
+
+  real_git="$(command -v git)" || return 1
+  cat >"$gbin/git" <<'SHIM'
+#!/usr/bin/env bash
+if [[ " $* " == *"/work/partial"* ]]; then
+  if [[ " $* " == *" bundle create "* ]]; then
+    printf 'fatal: missing required object\n' >&2
+    exit 1
+  fi
+  if [[ " $* " == *" rev-list "* && " $* " == *" --missing=print "* ]]; then
+    printf '?deadbeef\n'
+    exit 0
+  fi
+fi
+exec "$REAL_GIT" "$@"
+SHIM
+  chmod +x "$gbin/git"
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$hh" PATH="$gbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    REAL_GIT="$real_git" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 1 ]] || {
+    printf '        missing-object repository exited %s, expected 1:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s="$(snapshot_of "$d")"
+  grep -q '^  repos: FAILED: ' "$s/MANIFEST.txt" || {
+    printf '        MANIFEST does not report repos as failed\n'
+    return 1
+  }
+  grep -q 'FAILED missing objects' "$s/repos/repos.txt" || {
+    printf '        repos.txt does not name the missing objects:\n%s\n' "$(cat "$s/repos/repos.txt")"
+    return 1
+  }
+  [[ ! -e "$s/repos/work/partial.bundle" ]] || {
+    printf '        a bundle was kept for a repository with missing objects\n'
+    return 1
+  }
+}
 
 
 
@@ -2932,6 +3061,9 @@ t 'a symlink to a newline destination is refused'      test_symlink_to_newline_d
 t 'a candidate mount with a tab is skipped'            test_candidate_mount_with_tab_is_skipped
 t 'same-size same-mtime changes are not hardlinked'    test_changed_content_same_size_and_mtime_not_hardlinked
 t 'volume identity comes from saved metadata'          test_volume_identity_uses_saved_metadata
+t 'bare git repositories are discovered and bundled'   test_bare_repository_is_discovered
+t 'bundle creation sets GIT_NO_LAZY_FETCH=1'           test_bundle_create_blocks_lazy_fetch
+t 'missing objects are reported as a repo failure'     test_missing_objects_are_reported_as_failure
 t 'prune enumeration failure exits 1 and keeps snapshots' test_prune_enumeration_failure_exits_1
 t 'prune deletion failure retires the victim first'    test_prune_deletion_failure_retires_snapshot
 

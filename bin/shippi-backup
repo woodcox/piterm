@@ -28,6 +28,10 @@ PROG="$(basename -- "$0")"
 # `git status` can refresh the index as an optional write. The backup must not
 # write outside <dest>/shippi-backup/, so ask git to skip optional locks.
 export GIT_OPTIONAL_LOCKS=0
+# Reading a partial clone can lazily fetch missing objects into its object
+# store. This must not write into $HOME, so tell Git versions that support the
+# control to fail on missing objects instead. Older Git ignores the variable.
+export GIT_NO_LAZY_FETCH=1
 # An inherited GIT_DIR overrides `git -C`, so bundle, verify or rev-parse would
 # read the wrong repository; drop every git location override for this shell.
 unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
@@ -1102,8 +1106,23 @@ find_home_repos() {
   # Prune the cache trees during the walk, not after it: node_modules and the
   # package caches can contain tens of thousands of entries and nothing worth
   # bundling. The case filter below stays as a second line of defence.
+  # `.git` entries cover working trees; a bare repository has no `.git` child,
+  # so also emit candidate `HEAD` files and validate their parent as a bare
+  # repository root below.
   while IFS= read -r -d '' gitpath; do
-    p="${gitpath%/.git}"
+    case "$gitpath" in
+      */.git)
+        p="${gitpath%/.git}"
+        ;;
+      */HEAD)
+        p="${gitpath%/HEAD}"
+        [[ -f "$p/HEAD" && -d "$p/objects" && -d "$p/refs" ]] || continue
+        [[ $(git -C "$p" rev-parse --is-bare-repository 2>/dev/null) == true ]] || continue
+        ;;
+      *)
+        continue
+        ;;
+    esac
     [[ -n $p ]] || continue
     case "$p" in
       "$HOME_ABS/node_modules"|"$HOME_ABS/node_modules/"*|*/node_modules|*/node_modules/*) continue ;;
@@ -1114,7 +1133,7 @@ find_home_repos() {
       esac
     done
     printf '%s\0' "$p"
-  done < <(find "$HOME_ABS" \( "${expr[@]}" -o -name node_modules \) -prune -o -name .git -prune -print0 2>/dev/null)
+  done < <(find "$HOME_ABS" \( "${expr[@]}" -o -name node_modules \) -prune -o -name .git -prune -print0 -o -type f -name HEAD -print0 2>/dev/null)
 }
 
 # `git bundle verify` is not a restore test: a bundle made from a shallow clone
@@ -1140,7 +1159,7 @@ _bundle_restores() {
 repos_component() {
   local outdir="$SNAP_DIR/repos"
   local -a repos=() rels=() bundles=()
-  local repo rel bundle branch head dirty history failed=0 i j
+  local repo rel bundle branch head dirty history missing failed=0 i j
 
   if ! mkdir -p -- "$outdir" 2>/dev/null; then
     status_fail repos "could not create $outdir"
@@ -1216,7 +1235,15 @@ repos_component() {
     if ! git -C "$repo" bundle create "$bundle" --all >/dev/null 2>>"$WORK_TMP/repos.log"; then
       rm -f -- "$bundle"
       failed=1
-      printf 'path: %s\n  bundle: FAILED to create\n\n' "$rel" >>"$outdir/repos.txt"
+      # A partial clone that is missing objects fails here instead of lazily
+      # fetching into the source repository. Say so explicitly when the
+      # missing-object list confirms why.
+      missing="$(git -C "$repo" rev-list --objects --all --missing=print 2>/dev/null)" || missing=""
+      if [[ $missing == '?'* || $missing == *$'\n?'* ]]; then
+        printf 'path: %s\n  bundle: FAILED missing objects (partial clone; fetch or backfill before backing up)\n\n' "$rel" >>"$outdir/repos.txt"
+      else
+        printf 'path: %s\n  bundle: FAILED to create\n\n' "$rel" >>"$outdir/repos.txt"
+      fi
       continue
     fi
 
