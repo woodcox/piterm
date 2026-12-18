@@ -1588,8 +1588,35 @@ case "${1:-}" in
       exit 0
     fi
     if [[ ${2:-} == inspect ]]; then
-      if [[ " $* " == *" --format "* ]]; then
-        vol="${@: -1}"
+      fmt=""
+      vols=()
+      want_fmt=0
+      for a in "${@:3}"; do
+        if (( want_fmt )); then
+          fmt="$a"
+          want_fmt=0
+          continue
+        fi
+        if [[ $a == --format ]]; then
+          want_fmt=1
+          continue
+        fi
+        vols+=("$a")
+      done
+      if [[ $fmt == *'{{.Name}}'* ]]; then
+        for vol in "${vols[@]}"; do
+          if [[ $vol == recreatedvol && -f $here/recreated ]]; then
+            created='2026-12-17T01:00:00Z'
+          else
+            created='2026-12-17T00:00:00Z'
+          fi
+          printf '%s\t%s\t{"Name":"%s","CreatedAt":"%s","Driver":"local"}\n' \
+            "$vol" "$created" "$vol" "$created"
+        done
+        exit 0
+      fi
+      if [[ $fmt == *'{{.CreatedAt}}'* ]]; then
+        vol="${vols[0]:-${@: -1}}"
         if [[ $vol == recreatedvol && -f $here/recreated ]]; then
           printf '2026-12-17T01:00:00Z\n'
         else
@@ -1604,11 +1631,17 @@ case "${1:-}" in
     exit 0
     ;;
   run)
-    # The script runs: docker run --rm --network none -v "$vol:/data:ro" \
-    #   HELPER_IMAGE tar -cz -C /data .  -> write the tarball to stdout.
+    # The script runs: docker run --rm --network none \
+    #   --mount type=volume,source="$vol",target=/data,readonly,volume-nocopy \
+    #   HELPER_IMAGE tar -cz -C /data . -> write the tarball to stdout.
+    printf '%s\n' "$*" >>"$here/run.log"
     vol=""
     for a in "$@"; do
       case "$a" in
+        type=volume,source=*,target=/data*)
+          vol="${a#type=volume,source=}"
+          vol="${vol%%,*}"
+          ;;
         *:/data:ro) vol="${a%%:*}" ;;
       esac
     done
@@ -1703,6 +1736,14 @@ SHIM
   }
   grep -q 'recreatedvol: export failed' "$s/MANIFEST.txt" || {
     printf '        MANIFEST does not warn about the recreated volume\n'
+    return 1
+  }
+  # A read-only bind alone still lets Docker copy files from the helper image
+  # into an empty volume; volume-nocopy must disable that copy-up.
+  grep -qF 'type=volume,source=goodvol,target=/data,readonly,volume-nocopy' \
+    "$volbin/run.log" || {
+    printf '        helper mount did not disable volume copy-up:\n%s\n' \
+      "$(cat "$volbin/run.log" 2>/dev/null)"
     return 1
   }
 }
@@ -2549,6 +2590,87 @@ test_changed_content_same_size_and_mtime_not_hardlinked() {
   }
 }
 
+test_volume_identity_uses_saved_metadata() {
+  local hh="$ROOT/volidentityhome" d="$ROOT/volidentitydest"
+  local vbin="$ROOT/volidentitybin" out rc s
+  mkdir -p "$hh/work" "$vbin"
+  printf 'data\n' >"$hh/work/file.txt"
+  cat >"$vbin/docker" <<'SHIM'
+#!/usr/bin/env bash
+set -u
+here="$(dirname "$0")"
+case "${1:-}" in
+  info) printf 'Server Version: fake\n'; exit 0 ;;
+  image) exit 0 ;;
+  volume)
+    if [[ ${2:-} == ls && " $* " == *" -q "* ]]; then
+      printf 'swapvol\n'
+      exit 0
+    fi
+    if [[ ${2:-} == inspect ]]; then
+      count=0
+      [[ -f $here/inspect-count ]] && count="$(cat "$here/inspect-count")"
+      count=$((count + 1))
+      printf '%s\n' "$count" >"$here/inspect-count"
+      if (( count == 1 )); then
+        created='2026-12-17T00:00:00Z'
+      else
+        created='2026-12-17T01:00:00Z'
+      fi
+      fmt=""
+      for a in "${@:3}"; do
+        if [[ $a == *'{{'* ]]; then
+          fmt="$a"
+        fi
+      done
+      if [[ $fmt == *'{{.Name}}'* ]]; then
+        printf 'swapvol\t%s\t{"Name":"swapvol","CreatedAt":"%s","Driver":"local"}\n' \
+          "$created" "$created"
+      elif [[ $fmt == *'{{.CreatedAt}}'* ]]; then
+        printf '%s\n' "$created"
+      else
+        printf '[{"Name":"swapvol","CreatedAt":"%s","Driver":"local"}]\n' "$created"
+      fi
+      exit 0
+    fi
+    printf 'DRIVER    VOLUME NAME\n'
+    exit 0
+    ;;
+  run)
+    tmp="$(mktemp -d)"
+    printf 'volume payload\n' >"$tmp/payload.txt"
+    tar -cz -C "$tmp" . 2>/dev/null
+    rm -rf -- "$tmp"
+    exit 0
+    ;;
+  ps|system|network|save) exit 0 ;;
+esac
+exit 0
+SHIM
+  chmod +x "$vbin/docker"
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$hh" PATH="$vbin:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes --with-volumes \
+    </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        --with-volumes exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s="$(snapshot_of "$d")"
+  grep -q '2026-12-17T00:00:00Z' "$s/docker/volumes.json" || {
+    printf '        volumes.json did not come from the saved metadata inspect\n'
+    return 1
+  }
+  [[ ! -e "$s/docker/volumes/swapvol.tar.gz" ]] || {
+    printf '        a replacement volume was archived as if it matched the metadata\n'
+    return 1
+  }
+  grep -q 'swapvol: export failed (volume identity changed)' "$s/MANIFEST.txt" || {
+    printf '        the replacement volume did not produce an identity warning\n'
+    return 1
+  }
+}
 
 
 
@@ -2809,6 +2931,7 @@ t '--prune strips leading zeros before range check'   test_prune_leading_zeros
 t 'a symlink to a newline destination is refused'      test_symlink_to_newline_destination_is_refused
 t 'a candidate mount with a tab is skipped'            test_candidate_mount_with_tab_is_skipped
 t 'same-size same-mtime changes are not hardlinked'    test_changed_content_same_size_and_mtime_not_hardlinked
+t 'volume identity comes from saved metadata'          test_volume_identity_uses_saved_metadata
 t 'prune enumeration failure exits 1 and keeps snapshots' test_prune_enumeration_failure_exits_1
 t 'prune deletion failure retires the victim first'    test_prune_deletion_failure_retires_snapshot
 

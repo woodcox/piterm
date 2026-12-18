@@ -821,7 +821,7 @@ docker_component() {
   local failed=0
   local container_q volume_q listing id ref short out safe partial taghash listing_file platforms
   local desc reuse_allowed
-  local vol identity current_identity
+  local vol current_identity
   local -a container_ids=()
   local -a volume_names=()
   declare -A refs=()
@@ -848,19 +848,33 @@ docker_component() {
   volume_q="$(docker volume ls -q 2>/dev/null)" || failed=1
   if [[ -n $volume_q ]]; then
     mapfile -t volume_names <<<"$volume_q"
-    if ! docker volume inspect "${volume_names[@]}" >"$dir/volumes.json" 2>/dev/null; then
+    # Ask for the identity and the full inspect object in the same call, so the
+    # baseline compared after export actually comes from the metadata saved in
+    # volumes.json. A separate identity inspect could see a replacement volume
+    # while volumes.json still describes the old one. A volume name can be
+    # deleted and reused before docker run binds it; CreatedAt changes with the
+    # instance, so retain it beside the metadata and compare it after export.
+    local volume_inspect="$WORK_TMP/volume-inspect.tsv"
+    local vname vcreated vjson sep=""
+    if docker volume inspect \
+      --format '{{.Name}}{{"\t"}}{{.CreatedAt}}{{"\t"}}{{json .}}' \
+      "${volume_names[@]}" >"$volume_inspect" 2>/dev/null; then
+      {
+        printf '[\n'
+        while IFS=$'\t' read -r vname vcreated vjson; do
+          [[ -n $vname ]] || continue
+          volume_identities["$vname"]="$vcreated"
+          printf '%s  %s\n' "$sep" "$vjson"
+          sep=","
+        done <"$volume_inspect"
+        printf '\n]\n'
+      } >"$dir/volumes.json" 2>/dev/null || {
+        printf '[]\n' >"$dir/volumes.json"
+        failed=1
+      }
+    else
       printf '[]\n' >"$dir/volumes.json"
       failed=1
-    fi
-    if (( WITH_VOLUMES )); then
-      # A volume name can be deleted and reused before docker run binds it.
-      # CreatedAt changes with the instance, so retain it beside the metadata
-      # and compare it after export instead of silently pairing old metadata
-      # with bytes from a replacement volume.
-      for vol in "${volume_names[@]}"; do
-        identity="$(docker volume inspect --format '{{.CreatedAt}}' "$vol" 2>/dev/null)" || identity=""
-        volume_identities["$vol"]="$identity"
-      done
     fi
   else
     printf '[]\n' >"$dir/volumes.json"
@@ -1016,8 +1030,12 @@ docker_component() {
         # mirroring the image-archive path.
         partial="$out.partial"
         rm -f -- "$partial"
+        # Mount read-only with volume-nocopy: a plain `:ro` still lets the
+        # daemon initialize an empty volume with files from /data in the helper
+        # image, silently adding them to the archived source data. Copy-up must
+        # stay disabled so an empty volume is exported empty, never populated.
         if docker run --rm --network none \
-          -v "$vol:/data:ro" \
+          --mount "type=volume,source=$vol,target=/data,readonly,volume-nocopy" \
           "$HELPER_IMAGE" tar -cz -C /data . \
           >"$partial" 2>>"$WORK_TMP/docker-volumes.log" &&
           gzip -t -- "$partial" 2>/dev/null &&
