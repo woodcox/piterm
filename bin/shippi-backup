@@ -85,7 +85,7 @@ HOME_CACHE_PATHS=(
   .bun/install/cache
 )
 
-# Snapshot directory names end in this timestamp. list_snapshots_desc orders on
+# Snapshot directory names end in this timestamp. Snapshot listing orders on
 # it, so the format and the length it produces are named once.
 SNAP_TS_FORMAT='%Y-%m-%dT%H-%M-%S'
 SNAP_TS_LEN=19
@@ -410,24 +410,41 @@ list_candidates() {
 # Snapshot directories for this host, newest first. The name ends in the
 # timestamp, so a --label prefix does not disturb the order; a directory whose
 # tail does not look like one is skipped (and warned about) rather than sorted
-# on nonsense, which would otherwise silently corrupt --prune.
-list_snapshots_desc() {
-  local hostdir="$1" d base key
-  local -a pairs=()
+# on nonsense, which would otherwise silently corrupt --prune. Directory
+# enumeration errors propagate instead of looking like an empty host.
+_list_snapshots_desc_into() {
+  local hostdir="$1" d base key tmp_file
+  local -n _snaps_out="$2"
+  local -a pairs=() result=()
+  _snaps_out=()
   [[ -d $hostdir ]] || return 0
+  tmp_file="$(mktemp "${WORK_TMP:-${TMPDIR:-/tmp}}/shippi-snapshots.XXXXXX")" || return 1
+  if ! find "$hostdir" -mindepth 1 -maxdepth 1 -type d -print0 >"$tmp_file" 2>/dev/null; then
+    rm -f -- "$tmp_file"
+    return 1
+  fi
   while IFS= read -r -d '' d; do
-    [[ -f "$d/.shippi-snapshot" ]] || continue
     base="${d##*/}"
+    # Pruning renames victims to this prefix before deleting their contents;
+    # an interrupted retirement is neither a usable snapshot nor a name to
+    # warn about on every later run.
+    if [[ $base == .shippi-retiring-* ]]; then
+      continue
+    fi
+    [[ -f "$d/.shippi-snapshot" ]] || continue
     key="${base: -SNAP_TS_LEN}"
     if [[ ! $key =~ $SNAP_TS_RE ]]; then
       warn "ignoring snapshot directory with unexpected name: $base"
       continue
     fi
     pairs+=("$(printf '%s\t%s' "$key" "$d")")
-  done < <(find "$hostdir" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null)
+  done <"$tmp_file"
+  rm -f -- "$tmp_file" || return 1
   if (( ${#pairs[@]} )); then
-    printf '%s\n' "${pairs[@]}" | sort -t$'\t' -k1,1r -k2,2r | cut -f2-
+    mapfile -t result < <(printf '%s\n' "${pairs[@]}" | sort -t$'\t' -k1,1r -k2,2r | cut -f2-)
+    _snaps_out=("${result[@]}")
   fi
+  return 0
 }
 
 status_ok() {
@@ -1409,10 +1426,38 @@ write_checksums() {
 prune_snapshots() {
   local keep="$1" hostdir="$2"
   local -a snaps=()
-  local snap completed=0
+  local snap completed=0 rc=0 d retire base
+  local nullglob_was_set=0
 
   (( keep == 0 )) && return 0
-  mapfile -t snaps < <(list_snapshots_desc "$hostdir")
+  if ! _list_snapshots_desc_into "$hostdir" snaps; then
+    warn "could not enumerate snapshots under $hostdir for pruning"
+    return 1
+  fi
+
+  # Finish any retirement an earlier interrupted prune left behind. These
+  # directories are already outside the eligible snapshot namespace.
+  if shopt -q nullglob; then
+    nullglob_was_set=1
+  fi
+  shopt -s nullglob
+  local -a retired=("$hostdir"/.shippi-retiring-*)
+  (( nullglob_was_set )) || shopt -u nullglob
+  for d in "${retired[@]}"; do
+    [[ -d $d && ! -L $d ]] || continue
+    case "$d" in
+      "$BACKUP_ROOT"/*) ;;
+      *)
+        warn "refusing to remove retired snapshot $d: outside $BACKUP_ROOT"
+        rc=1
+        continue
+        ;;
+    esac
+    if ! rm -rf -- "$d"; then
+      warn "could not remove retired snapshot $d"
+      rc=1
+    fi
+  done
 
   for snap in "${snaps[@]}"; do
     # Only completed snapshots consume retention slots. Incomplete snapshots
@@ -1431,20 +1476,33 @@ prune_snapshots() {
     fi
     case "$snap" in
       "$BACKUP_ROOT"/*)
-        # Re-check the marker immediately before deleting: a directory that
+        # Re-check the marker immediately before retiring: a directory that
         # is not ours must survive even if it appeared in the list.
         if [[ -f "$snap/.shippi-snapshot" ]]; then
-          if ! rm -rf -- "$snap"; then
-            warn "could not remove old snapshot $snap"
+          base="${snap##*/}"
+          retire="$hostdir/.shippi-retiring-$base-$$-$RANDOM"
+          # Take the victim out of the eligible snapshot namespace before
+          # removing any payload. If recursive deletion is interrupted, the
+          # damaged directory is ignored as a snapshot (not counted toward
+          # retention) and the next prune retries removing it.
+          if ! mv -T -- "$snap" "$retire" 2>/dev/null; then
+            warn "could not retire old snapshot $snap"
+            rc=1
+            continue
+          fi
+          if ! rm -rf -- "$retire"; then
+            warn "could not remove retired snapshot $retire"
+            rc=1
           fi
         fi
         ;;
       *)
         warn "refusing to remove $snap: outside $BACKUP_ROOT"
+        rc=1
         ;;
     esac
   done
-  return 0
+  return "$rc"
 }
 
 set_latest() {
@@ -1531,16 +1589,20 @@ verify_snapshot() {
 # the marker.
 select_prev_snapshot() {
   local d
+  local -a snaps=()
   PREV_SNAPSHOT=""
-  if [[ -d $HOST_DIR ]]; then
-    while IFS= read -r d; do
-      [[ -n $d ]] || continue
-      if [[ -f "$d/.shippi-complete" ]]; then
-        PREV_SNAPSHOT="$d"
-        break
-      fi
-    done < <(list_snapshots_desc "$HOST_DIR")
+  [[ -d $HOST_DIR ]] || return 0
+  if ! _list_snapshots_desc_into "$HOST_DIR" snaps; then
+    warn "could not enumerate snapshots under $HOST_DIR"
+    return 1
   fi
+  for d in "${snaps[@]}"; do
+    if [[ -f "$d/.shippi-complete" ]]; then
+      PREV_SNAPSHOT="$d"
+      break
+    fi
+  done
+  return 0
 }
 
 # Serialize runs that target the same host directory. Without this, a run that
@@ -1654,7 +1716,7 @@ run_backup() {
   SNAP_DIR="$HOST_DIR/$SNAP_NAME"
 
   if (( DRY_RUN )); then
-    select_prev_snapshot
+    select_prev_snapshot || return 1
     print_plan
     return 0
   fi
@@ -1670,7 +1732,7 @@ run_backup() {
   fi
   acquire_lock "$HOST_DIR/.lock" || exit 2
 
-  select_prev_snapshot
+  select_prev_snapshot || exit 2
 
   # Fail before writing anything if this exact snapshot name is taken. Never
   # overwrite a backup.
@@ -1787,7 +1849,12 @@ run_backup() {
   # old snapshots too, because pruning could remove the snapshot latest still
   # names.
   if (( failed == 0 && published == 1 )); then
-    prune_snapshots "$KEEP" "$HOST_DIR"
+    if ! prune_snapshots "$KEEP" "$HOST_DIR"; then
+      # Keep the newly published latest and completed snapshot intact so the
+      # next run can retry retention; the error still fails this run loudly.
+      warn "pruning did not complete; latest and this snapshot were kept"
+      failed=1
+    fi
   elif (( failed == 0 && KEEP > 0 )); then
     warn "not pruning old snapshots because latest was not published"
   elif (( KEEP > 0 )); then

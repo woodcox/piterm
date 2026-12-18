@@ -835,7 +835,8 @@ test_prune_counts_only_completed_snapshots() {
 # ---------------------------------------------------------------------------
 
 snapshot_of() {
-  find "$1/shippi-backup" -name .shippi-snapshot -printf '%h\n' 2>/dev/null | sort | tail -n 1
+  find "$1/shippi-backup" -name .shippi-snapshot -printf '%h\n' 2>/dev/null |
+    grep -vF '/.shippi-retiring-' | sort | tail -n 1
 }
 
 test_concurrent_run_cannot_prune_an_active_snapshot() {
@@ -2510,7 +2511,183 @@ EOF
 
 
 
+test_prune_enumeration_failure_exits_1() {
+  local d="$ROOT/pruneenumdest" fbin="$ROOT/pruneenumfind" real_find
+  local out rc s1 s2 h count
+  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        first backup exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s1="$(snapshot_of "$d")"
+  h="$(dirname "$s1")"
 
+  real_find="$(command -v find)" || return 1
+  mkdir -p "$fbin"
+  cat >"$fbin/find" <<'SHIM'
+#!/usr/bin/env bash
+set -u
+target=0
+for a in "$@"; do
+  case "$a" in
+    "$PRUNE_ROOT"/*)
+      rest="${a#"$PRUNE_ROOT"/}"
+      if [[ $rest != */* ]]; then
+        target=1
+      fi
+      ;;
+  esac
+done
+if (( target )); then
+  n=0
+  [[ -f $PRUNE_COUNT ]] && n="$(cat "$PRUNE_COUNT")"
+  n=$((n + 1))
+  printf '%s\n' "$n" >"$PRUNE_COUNT"
+  if (( n >= 2 )); then
+    printf 'injected snapshot enumeration failure\n' >&2
+    exit 1
+  fi
+fi
+exec "$REAL_FIND" "$@"
+SHIM
+  chmod +x "$fbin/find"
+
+  sleep 1
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$TEST_HOME" PATH="$fbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    PRUNE_ROOT="$d/shippi-backup" PRUNE_COUNT="$ROOT/pruneenum.count" \
+    REAL_FIND="$real_find" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes --prune 1 \
+    </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 1 ]] || {
+    printf '        a prune enumeration failure exited %s, expected 1:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ $out == *"could not enumerate snapshots"* ]] || {
+    printf '        the prune enumeration failure was not reported:\n%s\n' "$out"
+    return 1
+  }
+  s2="$(snapshot_of "$d")"
+  [[ $s2 != "$s1" && -f "$s1/.shippi-snapshot" ]] || {
+    printf '        old snapshots were removed despite the enumeration failure\n'
+    return 1
+  }
+  [[ -f "$s2/.shippi-complete" ]] || {
+    printf '        the new snapshot was not completed\n'
+    return 1
+  }
+  [[ "$(readlink "$h/latest")" == "${s2##*/}" ]] || {
+    printf '        latest did not stay published at the new snapshot\n'
+    return 1
+  }
+  count="$(snapshot_dirs | wc -l | tr -d ' ')"
+  [[ $count -eq 2 ]] || {
+    printf '        expected 2 snapshots after the enumeration failure, found %s\n' "$count"
+    return 1
+  }
+}
+
+test_prune_deletion_failure_retires_snapshot() {
+  local hh="$ROOT/pruneretirehome" d="$ROOT/pruneretiredest"
+  local rmbin="$ROOT/pruneretire-rm" flag="$ROOT/pruneretire.flag"
+  local real_rm out rc s1 s2 s3 h retired
+  mkdir -p "$hh/work"
+  printf 'data\n' >"$hh/work/file.txt"
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$hh" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        first backup exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s1="$(snapshot_of "$d")"
+  h="$(dirname "$s1")"
+
+  real_rm="$(command -v rm)" || return 1
+  mkdir -p "$rmbin"
+  cat >"$rmbin/rm" <<'SHIM'
+#!/usr/bin/env bash
+set -u
+for a in "$@"; do
+  case "$a" in
+    "$PRUNE_HOST"/.shippi-retiring-*)
+      if [[ ! -f $RM_FLAG ]]; then
+        : >"$RM_FLAG"
+        "$REAL_RM" -f -- "$a/home/work/file.txt" 2>/dev/null || true
+        printf 'injected rm failure\n' >&2
+        exit 1
+      fi
+      ;;
+  esac
+done
+exec "$REAL_RM" "$@"
+SHIM
+  chmod +x "$rmbin/rm"
+
+  sleep 1
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$hh" PATH="$rmbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    PRUNE_HOST="$h" RM_FLAG="$flag" REAL_RM="$real_rm" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes --prune 1 \
+    </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 1 ]] || {
+    printf '        a prune deletion failure exited %s, expected 1:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ $out == *"could not remove retired snapshot"* ]] || {
+    printf '        the deletion failure was not reported:\n%s\n' "$out"
+    return 1
+  }
+  s2="$(snapshot_of "$d")"
+  [[ $s2 != "$s1" && ! -e "$s1" ]] || {
+    printf '        the old snapshot was not moved out of the eligible namespace\n'
+    return 1
+  }
+  [[ -f "$s2/.shippi-complete" && "$(readlink "$h/latest")" == "${s2##*/}" ]] || {
+    printf '        the new snapshot or latest was not left intact\n'
+    return 1
+  }
+  retired="$(find "$h" -mindepth 1 -maxdepth 1 -type d -name '.shippi-retiring-*' | head -n 1)"
+  [[ -n $retired && -f "$retired/.shippi-snapshot" ]] || {
+    printf '        the interrupted retirement was not distinguishable\n'
+    return 1
+  }
+  [[ ! -e "$retired/home/work/file.txt" ]] || {
+    printf '        the simulated partial deletion did not run\n'
+    return 1
+  }
+
+  # A retired directory whose name still ends in a timestamp must neither
+  # count as a completed snapshot nor survive the next pruning run.
+  local fake="$h/.shippi-retiring-fake-2099-01-01T00-00-00"
+  mkdir -p "$fake"
+  : >"$fake/.shippi-snapshot"
+  : >"$fake/.shippi-complete"
+  sleep 1
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$hh" PATH="$rmbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    PRUNE_HOST="$h" RM_FLAG="$flag" REAL_RM="$real_rm" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes --prune 2 \
+    </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        the retry prune exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s3="$(snapshot_of "$d")"
+  [[ $s3 != "$s2" && -f "$s3/.shippi-complete" ]] || {
+    printf '        the retry did not produce a completed snapshot\n'
+    return 1
+  }
+  [[ -f "$s2/.shippi-complete" ]] || {
+    printf '        an interrupted retirement displaced an intact snapshot\n'
+    return 1
+  }
+  [[ -z "$(find "$h" -mindepth 1 -maxdepth 1 -type d -name '.shippi-retiring-*' -print -quit)" ]] || {
+    printf '        retired directories were left behind after the retry\n'
+    return 1
+  }
+}
 
 # ---------------------------------------------------------------------------
 
@@ -2587,6 +2764,8 @@ printf '\nreview follow-ups\n'
 t '--prune strips leading zeros before range check'   test_prune_leading_zeros
 t 'a symlink to a newline destination is refused'      test_symlink_to_newline_destination_is_refused
 t 'a candidate mount with a tab is skipped'            test_candidate_mount_with_tab_is_skipped
+t 'prune enumeration failure exits 1 and keeps snapshots' test_prune_enumeration_failure_exits_1
+t 'prune deletion failure retires the victim first'    test_prune_deletion_failure_retires_snapshot
 
 printf '\n%s passed, %s failed\n\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]] || exit 1
