@@ -723,6 +723,36 @@ _archive_reuse_is_intact() {
   [[ $actual == "$expected" ]]
 }
 
+# `docker save` writes every locally available platform of a multi-platform
+# image, but the image ID is the stable index digest: pulling a new variant
+# leaves the reuse key unchanged while changing what a fresh save would write.
+# The available platform set lives in the API's `Manifests` field, which is
+# gated behind `manifests=1` and never requested by the `docker image inspect`
+# CLI, so ask the daemon directly. Prints one
+# "<os>\t<arch>\t<variant>\t<digest>" line per available manifest, sorted.
+# Returns non-zero when the set cannot be read (no curl/jq, a remote daemon, a
+# permission error), so the caller disables reuse rather than risk omitting a
+# variant.
+_docker_available_platforms() {
+  local id="$1" ver sock out
+  command -v curl >/dev/null 2>&1 || return 1
+  command -v jq >/dev/null 2>&1 || return 1
+  ver="$(docker version --format '{{.Server.APIVersion}}' 2>/dev/null)" || return 1
+  [[ $ver =~ ^[0-9]+\.[0-9]+$ ]] || return 1
+  sock="${DOCKER_HOST:-unix:///var/run/docker.sock}"
+  [[ $sock == unix://* ]] || return 1
+  sock="${sock#unix://}"
+  out="$(curl -sS --max-time 10 --unix-socket "$sock" \
+    "http://localhost/v$ver/images/sha256%3A${id#sha256:}/json?manifests=1" 2>/dev/null)" || return 1
+  out="$(jq -r '.Manifests[]? | select(.Available) |
+    [ (.Descriptor.platform.os // "?"),
+      (.Descriptor.platform.architecture // "?"),
+      (.Descriptor.platform.variant // ""),
+      .Descriptor.digest ] | @tsv' <<<"$out" | LC_ALL=C sort)" || return 1
+  [[ -n $out ]] || return 1
+  printf '%s\n' "$out"
+}
+
 docker_component() {
   if ! command -v docker >/dev/null 2>&1; then
     status_skip docker "no docker binary"
@@ -736,6 +766,7 @@ docker_component() {
   local dir="$SNAP_DIR/docker"
   local failed=0
   local container_q volume_q listing id ref short out safe partial taghash listing_file platforms
+  local desc reuse_allowed
   local vol identity current_identity
   local -a container_ids=()
   local -a volume_names=()
@@ -823,16 +854,26 @@ docker_component() {
     [[ -n $safe ]] || safe="image"
 
     # The filename records a hash of the whole sorted tag set *and* the image's
-    # manifest descriptors. Hashing only tags[0] would drop a second tag on
-    # hardlink reuse; hashing only the image ID would not change when a platform
-    # variant is added that leaves the preferred platform (and thus the listed
-    # ID) unchanged, yet `docker save` with no --platform writes every locally
-    # present variant. The containerd store exposes the platform manifests in
-    # `.Manifests`; folding their descriptors into the name makes a changed
-    # platform set change the name and force a fresh save instead of reusing an
-    # archive that lacks the new variant. On a store without that field the
-    # inspect fails and the empty string keeps reuse working, just unguarded.
-    platforms="$(docker image inspect --format '{{json .Manifests}}' "${tags[0]}" 2>/dev/null)" || platforms=""
+    # locally available platform set. Hashing only tags[0] would drop a second
+    # tag on hardlink reuse; hashing only the image ID would not change when a
+    # platform variant is pulled, because the ID is the stable index digest and
+    # `docker save` (no --platform) writes every locally available variant. A
+    # changed platform set must therefore change the name and force a fresh save
+    # instead of reusing an archive that lacks the new variant. Single-platform
+    # images have no variant to add, so they reuse on ID and tags alone.
+    reuse_allowed=1
+    platforms=""
+    desc="$(docker image inspect --format '{{json .Descriptor}}' "${tags[0]}" 2>/dev/null)" || desc=""
+    case "$desc" in
+      *'image.index'*|*'manifest.list'*)
+        # Multi-platform: the available platform set is only reachable through
+        # the API. If it cannot be read, disable reuse for this image rather
+        # than risk reusing an archive that omits a newly pulled variant.
+        if ! platforms="$(_docker_available_platforms "$id")"; then
+          reuse_allowed=0
+        fi
+        ;;
+    esac
     taghash="$(printf '%s\n' "${tags[@]}" "$platforms" | LC_ALL=C sort | sha256sum | cut -c1-12)"
     out="$dir/images/${safe}-${short}-${taghash}.tar.gz"
 
@@ -841,7 +882,7 @@ docker_component() {
     # the checksums, so an archive from an interrupted run can never be
     # hardlinked; the checksum re-check catches an archive damaged after the
     # run completed, which the marker alone cannot prove.
-    if [[ -n $PREV_SNAPSHOT && -f "$PREV_SNAPSHOT/.shippi-complete" &&
+    if (( reuse_allowed )) && [[ -n $PREV_SNAPSHOT && -f "$PREV_SNAPSHOT/.shippi-complete" &&
           -f "$PREV_SNAPSHOT/docker/images/${safe}-${short}-${taghash}.tar.gz" ]] &&
       _archive_reuse_is_intact "$PREV_SNAPSHOT" "${safe}-${short}-${taghash}.tar.gz" &&
       ln "$PREV_SNAPSHOT/docker/images/${safe}-${short}-${taghash}.tar.gz" "$out" 2>/dev/null; then

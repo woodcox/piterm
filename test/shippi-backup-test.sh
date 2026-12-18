@@ -129,6 +129,10 @@ case "${1:-}" in
     printf 'Server Version: fake\n'
     exit 0
     ;;
+  version)
+    printf '1.57\n'
+    exit 0
+    ;;
   image)
     if [[ ${2:-} == ls ]]; then
       # Every tag of the image, a digest-only ref for the same image (which
@@ -142,12 +146,14 @@ case "${1:-}" in
       exit 0
     fi
     if [[ ${2:-} == inspect ]]; then
-      # The image's platform set, mutable via <shim dir>/platforms so a test
-      # can add a platform variant without changing the image ID or tags.
-      if [[ -f $here/platforms ]]; then
-        cat "$here/platforms"
+      # `.Descriptor` is the OCI descriptor of the image target: an index
+      # mediaType marks a multi-platform image (the case the platform-reuse
+      # test exercises). Mutable via <shim dir>/descriptor; the default is a
+      # single-platform manifest, so most tests never reach the daemon API.
+      if [[ -f $here/descriptor ]]; then
+        cat "$here/descriptor"
       else
-        printf 'linux/amd64\n'
+        printf '{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:%s","size":528}\n' "$IMAGE_ID"
       fi
       exit 0
     fi
@@ -1124,15 +1130,40 @@ test_tag_set_change_forces_resave() {
 }
 
 test_platform_set_change_forces_resave() {
-  # `docker save` with no --platform writes every locally present variant. The
-  # image ID and tag set stay the same when a variant is added that does not
-  # change the preferred platform, so reuse must key on the platform set too:
-  # a changed set must re-save rather than hardlink an archive that lacks the
-  # new variant.
-  local d="$ROOT/platformdest" out rc s1 s2 before after
-  rm -f "$FAKE_BIN/platforms"
+  # `docker save` (no --platform) writes every locally available platform, but
+  # the image ID is the stable index digest, so pulling a variant leaves the ID
+  # and tag unchanged while changing what a fresh save would write. Reuse must
+  # key on the available platform set read from the daemon's manifests=1 API.
+  local d="$ROOT/platformdest" out rc s1 s2 before after curlbin="$ROOT/platformcurl"
+  local a1 a2
+  rm -f "$FAKE_BIN/descriptor"
+  # Any early return must not leak the index descriptor into later tests.
+  trap 'rm -f "$FAKE_BIN/descriptor"' RETURN
   printf 'fakeimage:latest\n' >"$FAKE_BIN/tags"
-  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)"; rc=$?
+  # The image is multi-platform: its target descriptor is an OCI index.
+  printf '{"mediaType":"application/vnd.oci.image.index.v1+json","digest":"sha256:%s","size":994}\n' \
+    '1111111111111111111111111111111111111111111111111111111111111111' >"$FAKE_BIN/descriptor"
+
+  # Fake curl answers the daemon's /images/<id>/json?manifests=1 with a canned
+  # response (mutable so the test can add a variant between runs).
+  mkdir -p "$curlbin"
+  printf '%s\n' '{"Manifests":[{"Available":true,"Descriptor":{"digest":"sha256:aaaa1111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","platform":{"os":"linux","architecture":"arm64"}}}]}' \
+    >"$curlbin/manifests.json"
+  cat >"$curlbin/curl" <<'SHIM'
+#!/usr/bin/env bash
+set -u
+here="$(dirname "$0")"
+cat "$here/manifests.json"
+SHIM
+  chmod +x "$curlbin/curl"
+
+  run_platform_backup() {
+    env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+      HOME="$TEST_HOME" PATH="$curlbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+      bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null
+  }
+
+  out="$(run_platform_backup 2>&1)"; rc=$?
   [[ $rc -eq 0 ]] || {
     printf '        first run exited %s:\n%s\n' "$rc" "$out"
     return 1
@@ -1140,10 +1171,11 @@ test_platform_set_change_forces_resave() {
   s1="$(snapshot_of "$d")"
   before="$(wc -l <"$FAKE_BIN/save.log" | tr -d ' ')"
 
-  # The image gains a platform variant; the listed ID and tags are unchanged.
-  printf 'linux/amd64\nlinux/arm64\n' >"$FAKE_BIN/platforms"
+  # The image gains a non-preferred variant; the listed ID and tag are unchanged.
+  printf '%s\n' '{"Manifests":[{"Available":true,"Descriptor":{"digest":"sha256:aaaa1111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","platform":{"os":"linux","architecture":"arm64"}}},{"Available":true,"Descriptor":{"digest":"sha256:bbbb2222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","platform":{"os":"linux","architecture":"amd64"}}}]}' \
+    >"$curlbin/manifests.json"
   sleep 1
-  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)"; rc=$?
+  out="$(run_platform_backup 2>&1)"; rc=$?
   [[ $rc -eq 0 ]] || {
     printf '        second run exited %s:\n%s\n' "$rc" "$out"
     return 1
@@ -1154,14 +1186,13 @@ test_platform_set_change_forces_resave() {
     printf '        a changed platform set reused the old archive (saves %s -> %s)\n' "$before" "$after"
     return 1
   }
-  local a1 a2
   a1="$(find "$s1/docker/images" -name '*.tar.gz' | head -n 1)"
   a2="$(find "$s2/docker/images" -name '*.tar.gz' | head -n 1)"
   [[ ${a1##*/} != "${a2##*/}" ]] || {
     printf '        archive name did not change with the platform set\n'
     return 1
   }
-  rm -f "$FAKE_BIN/platforms"
+  rm -f "$FAKE_BIN/descriptor"
 }
 
 test_interrupted_snapshot_is_not_reused() {
