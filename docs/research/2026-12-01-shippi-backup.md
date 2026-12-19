@@ -139,10 +139,14 @@ One bad image does not lose the home snapshot.
 - **There is no scheduling.** `shippi-backup` is a command, not a timer. Run
   it when you plug the drive in, or add your own systemd timer or cron entry.
   It is safe to run repeatedly: each run creates a new snapshot.
-- **Git bundles only carry commits.** Stashes, untracked files, ignored files
-  and uncommitted edits are not in the bundle. They are in `home/` if they are
+- **Git bundles only carry commits.** Untracked files, ignored files and
+  uncommitted edits are not in the bundle. They are in `home/` if they are
   under `$HOME`, which is why `repos.txt` records how much uncommitted work
-  exists. A bundle restores history, not your working tree.
+  exists. A bundle restores history, not your working tree. With Git 2.56.1,
+  `git bundle create --all` included the current `refs/stash` in a disposable
+  repository, so the current stash may be recoverable from the bundle, but a
+  normal `git clone` from the bundle will not restore that stash ref. The full
+  stash reflog lives in the home mirror (`home/`).
 - **`/etc` is not mirrored.** Only the listed read-only system files are
   captured. Rebuild the OS with `install.sh`; the backup is for data, not for
   cloning a machine image.
@@ -177,10 +181,12 @@ the second refuses and writes nothing. `--prune N` keeps the N newest completed
 snapshots for this host and deletes older completed ones. Incomplete snapshots
 do not count toward N and are removed during pruning: they are neither valid
 restore points nor reuse sources. Before removing a victim's contents, pruning
-retires it by renaming it to a `.shippi-retiring-*` name outside the eligible
-snapshot namespace, so an interrupted deletion cannot leave a damaged directory
-that counts as a retained completed snapshot; the next prune retries removing
-retired directories. If pruning cannot enumerate snapshots or remove a victim,
+retires it by renaming it into a tool-owned `.shippi-retiring/` directory under
+the host directory (created with mode 700), outside the eligible snapshot
+namespace, so an interrupted deletion cannot leave a damaged directory that
+counts as a retained completed snapshot; the next prune retries removing entries
+inside `.shippi-retiring/` and never touches plain `.shippi-retiring-*` entries
+in the host directory. If pruning cannot enumerate snapshots or remove a victim,
 the run keeps the newly published `latest` and completed snapshot but exits
 non-zero so the next run can retry retention. `latest` points at the newest
 snapshot that completed; a run with a `FAILED` component leaves it on the
@@ -201,7 +207,9 @@ never pruned away.
 - `--list` - print the candidate drives as `path<TAB>fstype<TAB>free bytes` and
   exit, so a script can choose one. vfat and exFAT mounts are not listed; they
   cannot hold the symlinks a `$HOME` mirror needs.
-- `--label NAME` - prefix the snapshot directory name.
+- `--label NAME` - prefix the snapshot directory name. Labels starting with
+  `.shippi-retiring` are rejected because that namespace is reserved for
+  retirement state.
 - `--prune N` (or `SHIPPI_BACKUP_KEEP`) - keep the N newest completed snapshots
   for this host. `0`, the default, never deletes anything.
 - `--with-volumes` - also export the contents of every Docker volume through a
@@ -238,7 +246,10 @@ never pruned away.
   stderr and the command exits `2` instead of waiting for a prompt.
 
 Exit codes: `0` fully ok; `1` backup completed but a component, `latest`
-publication or pruning failed; `2` usage or destination error, nothing written.
+publication or pruning failed; `2` usage or destination error, nothing written;
+`3` setup failed after creating host state (for example lock contention or a
+snapshot setup failure): no snapshot was produced, though a partial directory
+or marker may remain.
 
 ## Verify a snapshot
 
@@ -288,25 +299,32 @@ bare repository. Everything below also works directly with `rsync`, `gzip`,
    timestamped snapshot, not the `latest` symlink: a concurrent backup can
    republish `latest` between steps, making later commands read a different
    snapshot than the one verified. A concurrent run with `--prune` can also
-   retire the selected timestamped snapshot after verification, because the
-   host lock serializes backup writers but does not protect restore readers.
-   Copy the chosen snapshot out of `<dest>/shippi-backup/` first and verify and
-   use that stable copy for every later step:
+   retire the selected timestamped snapshot, because the host lock serializes
+   backup writers but does not protect restore readers. If retention removes the
+   source during the copy, `cp -a` leaves a partial tree whose already-copied
+   artifacts can still pass `--verify`. Stop `--prune` backups (or otherwise hold
+   retention) before starting the copy, copy into a fresh staging directory
+   unique to this snapshot so two hosts' same-timestamp snapshots can never
+   merge into one directory, check that `cp` succeeded and stop on error, and
+   verify and use only the staged copy for every later step:
 
    ```bash
    src=/media/user/USB/shippi-backup/box/2026-12-01T03-00-00
-   restore=/media/user/USB/shippi-backup-restore
-   mkdir -p "$restore"
-   cp -a "$src" "$restore/"
-   snap="$restore/${src##*/}"
+   restore_root=/media/user/USB/shippi-backup-restore
+   mkdir -p "$restore_root"
+   stage="$(mktemp -d "$restore_root/${src##*/}.XXXXXX")" || exit 1
+   snap="$stage/${src##*/}"
+   cp -a -- "$src" "$snap" || { echo "copy failed; not restoring" >&2; exit 1; }
    shippi-backup --verify "$snap"      # or: cd "$snap" && sha256sum --strict -c CHECKSUMS.sha256
    cat "$snap/MANIFEST.txt"
    ```
 
-   If copying the snapshot out is not practical, coordinate a retention hold
-   instead: stop backups that use `--prune` for the full restore, resolve
-   `latest` to a concrete timestamp once, and keep that snapshot until every
-   restore step is complete.
+   Once the copy has completed successfully, retention may resume; keep the
+   staged copy until every restore step is complete. If stopping `--prune`
+   backups while the copy runs is not practical, coordinate a retention hold
+   instead: stop backups that use `--prune` for the full restore (including the
+   copy), resolve `latest` to a concrete timestamp once, and keep that snapshot
+   until every restore step is complete.
 
    Do not restore from a snapshot whose checksums fail or whose manifest has
    a component you need marked `FAILED`.
@@ -338,12 +356,13 @@ bare repository. Everything below also works directly with `rsync`, `gzip`,
    separate directory first and compare before copying (for example
    `rsync -aHAX --numeric-ids "$snap/home/" /mnt/restore-home/`, then
    `diff -ru` against `$HOME`), or preview an in-place merge with
-   `rsync -aHAX --numeric-ids --itemize-changes -n --delete "$snap/home/" "$HOME/"`
-   and review which existing files would be replaced or deleted before removing
-   `-n`. Do not add `--delete` with an `--exclude` here - `--exclude=/backups`
-   protects only that one path, and a backup under a custom destination such as
-   `$HOME/archives` is a different subtree that `--delete` would remove, taking
-   the snapshot with it.
+   `rsync -aHAX --numeric-ids --itemize-changes -n "$snap/home/" "$HOME/"`
+   and review which existing files would be overwritten. Keep `--delete` out of
+   this in-home preview and merge: `--exclude=/backups` protects only that one
+   path, and a snapshot under a custom destination such as `$HOME/archives` is a
+   different subtree that `--delete` would remove, taking the snapshot itself
+   with it. Use the deletion form above only after the snapshot copy is outside
+   the target `$HOME`.
 
    If restoring to a fresh user, create the user first, then run rsync as that
    user or fix ownership with `chown -R`. `--delete` makes the destination

@@ -96,7 +96,11 @@ host_dir() {
 
 snapshot_dirs() {
   local hostdir d
-  hostdir="$(host_dir)" || return 1
+  if (( $# > 0 )); then
+    hostdir="$1"
+  else
+    hostdir="$(host_dir)" || return 1
+  fi
   for d in "$hostdir"/*/; do
     # Strip the trailing slash before -L: a slash would make -L dereference the
     # symlink, and latest/ would then look like a snapshot directory.
@@ -128,6 +132,19 @@ case "${1:-}" in
   info)
     printf 'Server Version: fake\n'
     exit 0
+    ;;
+  context)
+    if [[ ${2:-} == inspect ]]; then
+      if [[ -f $here/context-fail ]]; then
+        exit 1
+      fi
+      if [[ -f $here/context-host ]]; then
+        cat "$here/context-host"
+      else
+        printf 'unix:///var/run/docker.sock\n'
+      fi
+      exit 0
+    fi
     ;;
   version)
     printf '1.57\n'
@@ -179,7 +196,12 @@ case "${1:-}" in
     printf '[{"Config":"%s.json","RepoTags":[%s],"Layers":[]}]' "$IMAGE_ID" "$tags" >"$tmp/manifest.json"
     # A little incompressible filler so the archive is not 200 bytes of text.
     head -c 65536 /dev/urandom >"$tmp/body.bin" 2>/dev/null || printf 'image contents\n' >"$tmp/body.bin"
-    tar -cf - -C "$tmp" "./$IMAGE_ID.json" ./manifest.json ./body.bin 2>/dev/null
+    if [[ -f $here/archive-index.json ]]; then
+      cp "$here/archive-index.json" "$tmp/index.json"
+      tar -cf - -C "$tmp" "./$IMAGE_ID.json" ./manifest.json ./body.bin ./index.json 2>/dev/null
+    else
+      tar -cf - -C "$tmp" "./$IMAGE_ID.json" ./manifest.json ./body.bin 2>/dev/null
+    fi
     rm -rf "$tmp"
     exit 0
     ;;
@@ -836,7 +858,7 @@ test_prune_counts_only_completed_snapshots() {
 
 snapshot_of() {
   find "$1/shippi-backup" -name .shippi-snapshot -printf '%h\n' 2>/dev/null |
-    grep -vF '/.shippi-retiring-' | sort | tail -n 1
+    grep -vF -e '/.shippi-retiring-' -e '/.shippi-retiring/' | sort | tail -n 1
 }
 
 test_concurrent_run_cannot_prune_an_active_snapshot() {
@@ -1576,6 +1598,7 @@ test_with_volumes_streams_archives_client_side() {
 #!/usr/bin/env bash
 set -u
 here="$(dirname "$0")"
+us=$'\x1f'
 case "${1:-}" in
   info) printf 'Server Version: fake\n'; exit 0 ;;
   image)
@@ -1610,8 +1633,8 @@ case "${1:-}" in
           else
             created='2026-12-17T00:00:00Z'
           fi
-          printf '%s\t%s\t{"Name":"%s","CreatedAt":"%s","Driver":"local"}\n' \
-            "$vol" "$created" "$vol" "$created"
+          printf '%s%s%s%s{"Name":"%s","CreatedAt":"%s","Driver":"local"}\n' \
+            "$vol" "$us" "$created" "$us" "$vol" "$created"
         done
         exit 0
       fi
@@ -1781,6 +1804,7 @@ test_prune_never_removes_latest_target() {
   # deletes the first, leaving latest naming the surviving snapshot.
   local d="$ROOT/latestprune" out rc h first target
   local rmbin="$ROOT/latestprune-bin" real_rm prune_log prune_target
+  local mvbin="$ROOT/latestprune-mv" real_mv retire_log retire_target
   out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)" || {
     printf '        first backup failed:\n%s\n' "$out"
     return 1
@@ -1789,11 +1813,37 @@ test_prune_never_removes_latest_target() {
   first="$(readlink "$h/latest")"
 
   # Final-state checks alone also pass if prune deletes the old latest target
-  # and repoints the link afterwards. Observe the link in the deletion window,
-  # only for snapshot directories under this test's host directory.
+  # and repoints the link afterwards. Observe the link at the retirement rename
+  # (before the old snapshot name disappears) and in the deletion window.
   real_rm="$(command -v rm)" || return 1
+  real_mv="$(command -v mv)" || return 1
   prune_log="$ROOT/latestprune-target"
-  mkdir -p "$rmbin"
+  retire_log="$ROOT/latestprune-retire"
+  mkdir -p "$rmbin" "$mvbin"
+  cat >"$mvbin/mv" <<'SHIM'
+#!/usr/bin/env bash
+set -u
+src=""
+dst=""
+for a in "$@"; do
+  case "$a" in
+    -T|--) continue ;;
+  esac
+  src="$dst"
+  dst="$a"
+done
+case "$dst" in
+  "$PRUNE_HOST_DIR"/.shippi-retiring/*)
+    target="$(readlink "$PRUNE_HOST_DIR/latest" 2>/dev/null)" || exit 1
+    printf '%s\n' "$target" >"$RETIRE_LOG" || exit 1
+    [[ "$target" != "${src##*/}" &&
+       -d "$PRUNE_HOST_DIR/$target" &&
+       -f "$PRUNE_HOST_DIR/$target/.shippi-snapshot" ]] || exit 1
+    ;;
+esac
+exec "$REAL_MV" "$@"
+SHIM
+  chmod +x "$mvbin/mv"
   cat >"$rmbin/rm" <<'SHIM'
 #!/usr/bin/env bash
 set -u
@@ -1815,11 +1865,22 @@ SHIM
 
   sleep 1
   out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
-    HOME="$TEST_HOME" PATH="$rmbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    HOME="$TEST_HOME" PATH="$mvbin:$rmbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
     REAL_RM="$real_rm" PRUNE_HOST_DIR="$h" PRUNE_LOG="$prune_log" \
+    REAL_MV="$real_mv" RETIRE_LOG="$retire_log" \
     bash "$SCRIPT" --dest "$d" --allow-unmounted --yes --prune 1 </dev/null 2>&1)"; rc=$?
   [[ $rc -eq 0 ]] || {
     printf '        --prune run exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+
+  [[ -f "$retire_log" ]] || {
+    printf '        latest was not observed at the retirement rename:\n%s\n' "$out"
+    return 1
+  }
+  retire_target="$(cat "$retire_log")"
+  [[ "$retire_target" != "$first" ]] || {
+    printf '        latest still pointed at the old snapshot when it was retired\n'
     return 1
   }
 
@@ -1840,6 +1901,10 @@ SHIM
   target="$(readlink "$h/latest")"
   [[ "$target" != "$first" ]] || {
     printf '        latest still points at the first snapshot after --prune 1\n'
+    return 1
+  }
+  [[ "$retire_target" == "$target" ]] || {
+    printf '        latest changed after the retirement rename instead of before it\n'
     return 1
   }
   [[ "$prune_target" == "$target" ]] || {
@@ -2599,6 +2664,7 @@ test_volume_identity_uses_saved_metadata() {
 #!/usr/bin/env bash
 set -u
 here="$(dirname "$0")"
+us=$'\x1f'
 case "${1:-}" in
   info) printf 'Server Version: fake\n'; exit 0 ;;
   image) exit 0 ;;
@@ -2624,8 +2690,8 @@ case "${1:-}" in
         fi
       done
       if [[ $fmt == *'{{.Name}}'* ]]; then
-        printf 'swapvol\t%s\t{"Name":"swapvol","CreatedAt":"%s","Driver":"local"}\n' \
-          "$created" "$created"
+        printf 'swapvol%s%s%s{"Name":"swapvol","CreatedAt":"%s","Driver":"local"}\n' \
+          "$us" "$created" "$us" "$created"
       elif [[ $fmt == *'{{.CreatedAt}}'* ]]; then
         printf '%s\n' "$created"
       else
@@ -2949,7 +3015,7 @@ SHIM
     printf '        latest did not stay published at the new snapshot\n'
     return 1
   }
-  count="$(snapshot_dirs | wc -l | tr -d ' ')"
+  count="$(snapshot_dirs "$h" | wc -l | tr -d ' ')"
   [[ $count -eq 2 ]] || {
     printf '        expected 2 snapshots after the enumeration failure, found %s\n' "$count"
     return 1
@@ -2980,7 +3046,7 @@ test_prune_deletion_failure_retires_snapshot() {
 set -u
 for a in "$@"; do
   case "$a" in
-    "$PRUNE_HOST"/.shippi-retiring-*)
+    "$PRUNE_HOST"/.shippi-retiring/*)
       if [[ ! -f $RM_FLAG ]]; then
         : >"$RM_FLAG"
         "$REAL_RM" -f -- "$a/home/work/file.txt" 2>/dev/null || true
@@ -3017,9 +3083,13 @@ SHIM
     printf '        the new snapshot or latest was not left intact\n'
     return 1
   }
-  retired="$(find "$h" -mindepth 1 -maxdepth 1 -type d -name '.shippi-retiring-*' | head -n 1)"
+  retired="$(find "$h/.shippi-retiring" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -n 1)"
   [[ -n $retired && -f "$retired/.shippi-snapshot" ]] || {
     printf '        the interrupted retirement was not distinguishable\n'
+    return 1
+  }
+  [[ "$(stat -c %a "$h/.shippi-retiring")" == 700 ]] || {
+    printf '        the retirement directory is not mode 0700\n'
     return 1
   }
   [[ ! -e "$retired/home/work/file.txt" ]] || {
@@ -3029,7 +3099,7 @@ SHIM
 
   # A retired directory whose name still ends in a timestamp must neither
   # count as a completed snapshot nor survive the next pruning run.
-  local fake="$h/.shippi-retiring-fake-2099-01-01T00-00-00"
+  local fake="$h/.shippi-retiring/fake-2099-01-01T00-00-00"
   mkdir -p "$fake"
   : >"$fake/.shippi-snapshot"
   : >"$fake/.shippi-complete"
@@ -3052,8 +3122,516 @@ SHIM
     printf '        an interrupted retirement displaced an intact snapshot\n'
     return 1
   }
-  [[ -z "$(find "$h" -mindepth 1 -maxdepth 1 -type d -name '.shippi-retiring-*' -print -quit)" ]] || {
+  [[ -z "$(find "$h/.shippi-retiring" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null)" ]] || {
     printf '        retired directories were left behind after the retry\n'
+    return 1
+  }
+}
+
+# ---------------------------------------------------------------------------
+
+test_candidate_mount_with_trailing_newline_is_skipped() {
+  local mounts="$ROOT/fake-mounts-newline" out
+  cat >"$mounts" <<'EOF'
+dev /mnt/good ext4 rw 0 0
+dev /mnt/trailing\012 ext4 rw 0 0
+EOF
+  out="$(
+    trap - EXIT
+    set +eu
+    set +o pipefail
+    # shellcheck disable=SC1090
+    source "$SCRIPT" || exit 1
+    set +eu
+    set +o pipefail
+    free_bytes() { printf '1073741824\n'; }
+    list_candidates "$mounts" 2>/dev/null
+  )"
+  if [[ $out != $'/mnt/good\text4\t1073741824' ]]; then
+    printf '        a mount with a trailing newline was offered or the good mount was lost: %q\n' "$out"
+    return 1
+  fi
+}
+
+test_dry_run_read_only_enumeration() {
+  local d="$ROOT/dryreadonlydest" out rc h before after
+  local notdir="$ROOT/not-a-tmpdir"
+  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)" || {
+    printf '        seed backup failed:\n%s\n' "$out"
+    return 1
+  }
+  h="$(dirname "$(snapshot_of "$d")")"
+  before="$(find "$h" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)"
+  printf 'not a directory\n' >"$notdir"
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$TEST_HOME" PATH="$FAKE_BIN:$PATH" TMPDIR="$notdir" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes --dry-run </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        repeat --dry-run with an unwritable TMPDIR exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ $out == *"Dry run: nothing written."* ]] || {
+    printf '        repeat --dry-run did not print its plan:\n%s\n' "$out"
+    return 1
+  }
+  after="$(find "$h" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)"
+  [[ $before == "$after" ]] || {
+    printf '        repeat --dry-run changed the host directory (%s -> %s)\n' "$before" "$after"
+    return 1
+  }
+
+  local d2="$ROOT/dryfindfaildest" fbin="$ROOT/dryfindfail" real_find h2 count
+  out="$(run_backup --dest "$d2" --allow-unmounted --yes 2>&1)" || {
+    printf '        seed backup for find failure failed:\n%s\n' "$out"
+    return 1
+  }
+  h2="$(dirname "$(snapshot_of "$d2")")"
+  real_find="$(command -v find)" || return 1
+  mkdir -p "$fbin"
+  cat >"$fbin/find" <<'SHIM'
+#!/usr/bin/env bash
+set -u
+for a in "$@"; do
+  if [[ $a == "$FAIL_HOST" ]]; then
+    printf 'injected find failure\n' >&2
+    exit 1
+  fi
+done
+exec "$REAL_FIND" "$@"
+SHIM
+  chmod +x "$fbin/find"
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$TEST_HOME" PATH="$fbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    REAL_FIND="$real_find" FAIL_HOST="$h2" \
+    bash "$SCRIPT" --dest "$d2" --allow-unmounted --yes --dry-run </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 1 ]] || {
+    printf '        dry-run with failed find enumeration exited %s, expected 1:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ $out == *"could not enumerate snapshots"* ]] || {
+    printf '        the find enumeration failure was not reported:\n%s\n' "$out"
+    return 1
+  }
+  count="$(snapshot_dirs "$h2" | wc -l | tr -d ' ')"
+  [[ $count -eq 1 ]] || {
+    printf '        failed dry-run enumeration changed snapshot count (%s)\n' "$count"
+    return 1
+  }
+}
+
+test_unresolvable_docker_context_disables_reuse() {
+  local d="$ROOT/contextdest" out rc before after
+  rm -f -- "$FAKE_BIN/descriptor" "$FAKE_BIN/context-host" "$FAKE_BIN/context-fail"
+  trap 'rm -f -- "$FAKE_BIN/descriptor" "$FAKE_BIN/context-host" "$FAKE_BIN/context-fail"' RETURN
+  printf 'fakeimage:latest\n' >"$FAKE_BIN/tags"
+  printf '{"mediaType":"application/vnd.oci.image.index.v1+json","digest":"sha256:%s","size":994}\n' \
+    '1111111111111111111111111111111111111111111111111111111111111111' >"$FAKE_BIN/descriptor"
+  printf 'tcp://127.0.0.1:2375\n' >"$FAKE_BIN/context-host"
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP -u DOCKER_HOST \
+    HOME="$TEST_HOME" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        backup with a non-unix context exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  before="$(wc -l <"$FAKE_BIN/save.log" | tr -d ' ')"
+  sleep 1
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP -u DOCKER_HOST \
+    HOME="$TEST_HOME" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        second backup with a non-unix context exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  after="$(wc -l <"$FAKE_BIN/save.log" | tr -d ' ')"
+  [[ $after -gt $before ]] || {
+    printf '        a non-unix context reused an archive (saves %s -> %s)\n' "$before" "$after"
+    return 1
+  }
+
+  rm -f -- "$FAKE_BIN/context-host"
+  : >"$FAKE_BIN/context-fail"
+  before="$after"
+  sleep 1
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP -u DOCKER_HOST \
+    HOME="$TEST_HOME" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        backup with an unresolvable context exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  after="$(wc -l <"$FAKE_BIN/save.log" | tr -d ' ')"
+  [[ $after -gt $before ]] || {
+    printf '        an unresolvable context reused an archive (saves %s -> %s)\n' "$before" "$after"
+    return 1
+  }
+}
+
+test_volume_inspect_empty_field_preserved() {
+  local vbin="$ROOT/emptyvolbin" d="$ROOT/emptyvoldest" out rc s
+  mkdir -p "$vbin"
+  cat >"$vbin/docker" <<'SHIM'
+#!/usr/bin/env bash
+set -u
+us=$'\x1f'
+case "${1:-}" in
+  info) printf 'Server Version: fake\n'; exit 0 ;;
+  image) exit 0 ;;
+  volume)
+    if [[ ${2:-} == ls && " $* " == *" -q "* ]]; then
+      printf 'emptyvol\nsecondvol\n'
+      exit 0
+    fi
+    if [[ ${2:-} == inspect ]]; then
+      fmt=""
+      for a in "$@"; do
+        case "$a" in *'{{.Name}}'*) fmt="$a" ;; esac
+      done
+      if [[ $fmt == *'{{.Name}}'* ]]; then
+        printf 'emptyvol%s%s{"Name":"emptyvol","CreatedAt":"","Driver":"local"}\n' "$us" "$us"
+        printf 'secondvol%s%s%s{"Name":"secondvol","CreatedAt":"2026-12-17T00:00:00Z","Driver":"local"}\n' \
+          "$us" '2026-12-17T00:00:00Z' "$us"
+        exit 0
+      fi
+      printf '[]\n'
+      exit 0
+    fi
+    printf 'DRIVER    VOLUME NAME\n'
+    exit 0
+    ;;
+  ps|system|network|run|save) exit 0 ;;
+esac
+exit 0
+SHIM
+  chmod +x "$vbin/docker"
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$TEST_HOME" PATH="$vbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        volume backup exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s="$(snapshot_of "$d")"
+  grep -qF '{"Name":"emptyvol","CreatedAt":"","Driver":"local"}' "$s/docker/volumes.json" || {
+    printf '        an empty volume inspect field shifted the columns:\n%s\n' "$(cat "$s/docker/volumes.json")"
+    return 1
+  }
+  grep -qF '{"Name":"secondvol","CreatedAt":"2026-12-17T00:00:00Z","Driver":"local"}' "$s/docker/volumes.json" || {
+    printf '        the following volume inspect row was lost or shifted:\n%s\n' "$(cat "$s/docker/volumes.json")"
+    return 1
+  }
+  grep -q '^  docker: ok$' "$s/MANIFEST.txt" || {
+    printf '        MANIFEST does not report docker as ok\n'
+    return 1
+  }
+}
+
+test_repo_discovery_failure_marks_repos_failed() {
+  local hh="$ROOT/repofailhome" d="$ROOT/repofaildest"
+  local fbin="$ROOT/repofailfind" real_find out rc s
+  mkdir -p "$hh/work" "$fbin"
+  printf 'data\n' >"$hh/work/file.txt"
+  real_find="$(command -v find)" || return 1
+  cat >"$fbin/find" <<'SHIM'
+#!/usr/bin/env bash
+set -u
+for a in "$@"; do
+  if [[ $a == "$FAIL_HOME" ]]; then
+    printf 'injected repository walk failure\n' >&2
+    exit 1
+  fi
+done
+exec "$REAL_FIND" "$@"
+SHIM
+  chmod +x "$fbin/find"
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$hh" PATH="$fbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    REAL_FIND="$real_find" FAIL_HOME="$hh" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 1 ]] || {
+    printf '        repo discovery failure exited %s, expected 1:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ $out == *"repos: FAILED"* ]] || {
+    printf '        repo discovery failure was not reported in output:\n%s\n' "$out"
+    return 1
+  }
+  s="$(snapshot_of "$d")"
+  grep -q '^  repos: FAILED: ' "$s/MANIFEST.txt" || {
+    printf '        MANIFEST does not report the repository discovery failure\n'
+    return 1
+  }
+  [[ ! -e "$s/.shippi-complete" ]] || {
+    printf '        repo discovery failure still completed the snapshot\n'
+    return 1
+  }
+}
+
+test_checksums_hash_in_bounded_batches() {
+  local snap="$ROOT/batchsnap" tmp="$ROOT/batchtmp"
+  local sbin="$ROOT/batchsha" real_sha out rc i fail_flag="$ROOT/batch.fail"
+  mkdir -p "$snap/system" "$tmp" "$sbin"
+  printf 'manifest\n' >"$snap/MANIFEST.txt"
+  for i in $(seq 1 250); do
+    printf 'file %s\n' "$i" >"$snap/system/file-$i.txt"
+  done
+  real_sha="$(command -v sha256sum)" || return 1
+  cat >"$sbin/sha256sum" <<'SHIM'
+#!/usr/bin/env bash
+set -u
+if [[ ${1:-} == -- ]]; then
+  shift
+fi
+if (( $# > 200 )); then
+  printf 'sha256sum received %d arguments\n' "$#" >&2
+  exit 1
+fi
+if [[ -n ${FAIL_ON_SECOND:-} && -f $FAIL_ON_SECOND ]]; then
+  n=0
+  [[ -f $SHA_COUNT ]] && n="$(cat "$SHA_COUNT")"
+  n=$((n + 1))
+  printf '%s\n' "$n" >"$SHA_COUNT"
+  if (( n >= 2 )); then
+    exit 1
+  fi
+fi
+exec "$REAL_SHA" -- "$@"
+SHIM
+  chmod +x "$sbin/sha256sum"
+
+  out="$(
+    trap - EXIT
+    set +eu
+    set +o pipefail
+    # shellcheck disable=SC1090
+    source "$SCRIPT" || exit 1
+    set +eu
+    set +o pipefail
+    SNAP_DIR="$snap"
+    WORK_TMP="$tmp"
+    unset FAIL_ON_SECOND
+    export PATH="$sbin:$PATH" REAL_SHA="$real_sha"
+    write_checksums
+  )"; rc=$?
+  [[ $rc -eq 0 && -f "$snap/CHECKSUMS.sha256" ]] || {
+    printf '        batched checksum run failed (%s):\n%s\n' "$rc" "$out"
+    return 1
+  }
+  ( cd "$snap" && "$real_sha" --strict -c CHECKSUMS.sha256 >/dev/null 2>&1 ) || {
+    printf '        batched checksums do not verify\n'
+    return 1
+  }
+
+  rm -f -- "$snap/CHECKSUMS.sha256" "$ROOT/batchsha.count"
+  : >"$fail_flag"
+  out="$(
+    trap - EXIT
+    set +eu
+    set +o pipefail
+    # shellcheck disable=SC1090
+    source "$SCRIPT" || exit 1
+    set +eu
+    set +o pipefail
+    SNAP_DIR="$snap"
+    WORK_TMP="$tmp"
+    export PATH="$sbin:$PATH" REAL_SHA="$real_sha"
+    export FAIL_ON_SECOND="$fail_flag" SHA_COUNT="$ROOT/batchsha.count"
+    write_checksums
+  )"; rc=$?
+  [[ $rc -ne 0 ]] || {
+    printf '        a failed checksum batch still succeeded\n'
+    return 1
+  }
+  [[ ! -e "$snap/CHECKSUMS.sha256" ]] || {
+    printf '        a failed checksum batch still published CHECKSUMS.sha256\n'
+    return 1
+  }
+}
+
+test_plain_retiring_like_dir_survives_while_retirement_retried() {
+  local hh="$ROOT/retiringhome" d="$ROOT/retiringdest"
+  local out rc s1 s2 h
+  mkdir -p "$hh/work"
+  printf 'data\n' >"$hh/work/file.txt"
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$hh" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        first backup exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s1="$(snapshot_of "$d")"
+  h="$(dirname "$s1")"
+
+  mkdir -p "$h/.shippi-retiring-notes"
+  printf 'keep me\n' >"$h/.shippi-retiring-notes/notes.txt"
+  mkdir -p "$h/.shippi-retiring/interrupted-old"
+  chmod 700 "$h/.shippi-retiring"
+  : >"$h/.shippi-retiring/interrupted-old/.shippi-snapshot"
+  printf 'partial\n' >"$h/.shippi-retiring/interrupted-old/partial.txt"
+
+  sleep 1
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$hh" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes --prune 1 </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        pruning run exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s2="$(snapshot_of "$d")"
+  [[ $s2 != "$s1" && ! -e "$s1" ]] || {
+    printf '        the new run did not produce a distinct snapshot and prune the old one\n'
+    return 1
+  }
+  [[ -f "$h/.shippi-retiring-notes/notes.txt" ]] || {
+    printf '        a plain .shippi-retiring-* user directory was deleted\n'
+    return 1
+  }
+  [[ -z "$(find "$h/.shippi-retiring" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]] || {
+    printf '        an interrupted retirement inside .shippi-retiring/ was not retried\n'
+    return 1
+  }
+}
+
+test_label_retiring_namespace_rejected_and_daily_prunes() {
+  local d1="$ROOT/labelreject" d2="$ROOT/labeldaily" out rc s1 s2
+  out="$(run_backup --dest "$d1" --allow-unmounted --yes --label .shippi-retiring --prune 1 2>&1)"; rc=$?
+  [[ $rc -eq 2 ]] || {
+    printf '        reserved label exited %s, expected 2:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ $out == *".shippi-retiring"* ]] || {
+    printf '        reserved label refusal did not name .shippi-retiring:\n%s\n' "$out"
+    return 1
+  }
+  [[ ! -e $d1 ]] || {
+    printf '        a reserved label wrote the destination\n'
+    return 1
+  }
+
+  out="$(run_backup --dest "$d2" --allow-unmounted --yes --label daily 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        ordinary daily label exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s1="$(snapshot_of "$d2")"
+  [[ ${s1##*/} == daily-* ]] || {
+    printf '        daily label was not reflected in the snapshot name\n'
+    return 1
+  }
+  sleep 1
+  out="$(run_backup --dest "$d2" --allow-unmounted --yes --label daily --prune 1 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        daily label prune exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s2="$(snapshot_of "$d2")"
+  [[ $s2 != "$s1" && ! -e "$s1" && ${s2##*/} == daily-* ]] || {
+    printf '        daily label did not prune the old snapshot cleanly\n'
+    return 1
+  }
+}
+
+test_post_write_setup_failure_exits_3() {
+  local d="$ROOT/exit3dest" out rc h lockfile lockfd
+  if ! command -v flock >/dev/null 2>&1; then
+    printf '        skip: flock(1) is not available to hold the lock\n'
+    return 0
+  fi
+  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)" || {
+    printf '        seed backup failed:\n%s\n' "$out"
+    return 1
+  }
+  h="$(dirname "$(snapshot_of "$d")")"
+  lockfile="$h/.lock"
+  exec {lockfd}>"$lockfile"
+  flock -n "$lockfd" || {
+    printf '        could not hold the host lock\n'
+    return 1
+  }
+  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)"; rc=$?
+  flock -u "$lockfd"
+  exec {lockfd}>&-
+  [[ $rc -eq 3 ]] || {
+    printf '        lock contention exited %s, expected 3:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ $out == *"already running"* ]] || {
+    printf '        lock contention did not report the lock:\n%s\n' "$out"
+    return 1
+  }
+}
+
+test_archive_platform_inventory_keys_name() {
+  local d="$ROOT/archiveplatdest" out rc s1 s2 before after
+  local curlbin="$ROOT/archiveplatcurl"
+  local expected_hash probe_hash arch
+  local probe_one=$'linux\tarm64\tv8\tsha256:aaaa1111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+  local probe_two=$'linux\tamd64\t\tsha256:bbbb2222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+  local archive_one=$'linux\tarm64\tv8\tsha256:aaaa1111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+  rm -f -- "$FAKE_BIN/descriptor" "$FAKE_BIN/archive-index.json"
+  trap 'rm -f -- "$FAKE_BIN/descriptor" "$FAKE_BIN/archive-index.json"' RETURN
+  printf 'fakeimage:latest\n' >"$FAKE_BIN/tags"
+  printf '{"mediaType":"application/vnd.oci.image.index.v1+json","digest":"sha256:%s","size":994}\n' \
+    '1111111111111111111111111111111111111111111111111111111111111111' >"$FAKE_BIN/descriptor"
+  mkdir -p "$curlbin"
+  printf '%s\n' '{"Manifests":[{"Available":true,"Descriptor":{"digest":"sha256:aaaa1111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","platform":{"os":"linux","architecture":"arm64","variant":"v8"}}},{"Available":true,"Descriptor":{"digest":"sha256:bbbb2222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","platform":{"os":"linux","architecture":"amd64"}}}]}' \
+    >"$curlbin/manifests.json"
+  cat >"$curlbin/curl" <<'SHIM'
+#!/usr/bin/env bash
+set -u
+here="$(dirname "$0")"
+cat "$here/manifests.json"
+SHIM
+  chmod +x "$curlbin/curl"
+  printf '%s\n' '{"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:aaaa1111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":100,"platform":{"os":"linux","architecture":"arm64","variant":"v8"}}]}' \
+    >"$FAKE_BIN/archive-index.json"
+
+  expected_hash="$(printf '%s\n' 'fakeimage:latest' "$archive_one" | LC_ALL=C sort | sha256sum | cut -c1-12)"
+  probe_hash="$(printf '%s\n' 'fakeimage:latest' "$probe_one" "$probe_two" | LC_ALL=C sort | sha256sum | cut -c1-12)"
+  [[ $expected_hash != "$probe_hash" ]] || {
+    printf '        fixture hashes unexpectedly collide\n'
+    return 1
+  }
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP -u DOCKER_HOST \
+    HOME="$TEST_HOME" PATH="$curlbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        first archive-key backup exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s1="$(snapshot_of "$d")"
+  arch="$(find "$s1/docker/images" -name '*.tar.gz' | head -n 1)"
+  [[ ${arch##*/} == *"-$expected_hash.tar.gz" ]] || {
+    printf '        archive was not named from its own platform inventory (%s, expected hash %s, probe hash %s)\n' \
+      "${arch##*/}" "$expected_hash" "$probe_hash"
+    return 1
+  }
+  [[ ${arch##*/} != *"-$probe_hash.tar.gz" ]] || {
+    printf '        archive was named from the pre-save probe instead of its index.json\n'
+    return 1
+  }
+  before="$(wc -l <"$FAKE_BIN/save.log" | tr -d ' ')"
+  sleep 1
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP -u DOCKER_HOST \
+    HOME="$TEST_HOME" PATH="$curlbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        second archive-key backup exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  after="$(wc -l <"$FAKE_BIN/save.log" | tr -d ' ')"
+  [[ $after -gt $before ]] || {
+    printf '        an archive with fewer platforms than the probe was reused (saves %s -> %s)\n' "$before" "$after"
+    return 1
+  }
+  s2="$(snapshot_of "$d")"
+  arch="$(find "$s2/docker/images" -name '*.tar.gz' | head -n 1)"
+  [[ ${arch##*/} == *"-$expected_hash.tar.gz" ]] || {
+    printf '        second archive was not named from its own platform inventory (%s)\n' "${arch##*/}"
     return 1
   }
 }
@@ -3142,6 +3720,18 @@ t '--verify --strict fails on malformed checksums'      test_verify_strict_rejec
 t '--verify fails when bundle enumeration fails'        test_verify_fails_when_bundle_enumeration_fails
 t 'prune enumeration failure exits 1 and keeps snapshots' test_prune_enumeration_failure_exits_1
 t 'prune deletion failure retires the victim first'    test_prune_deletion_failure_retires_snapshot
+
+printf '\nsecond review regressions\n'
+t 'a mount with a trailing newline is skipped'         test_candidate_mount_with_trailing_newline_is_skipped
+t 'repeat --dry-run enumerates snapshots read-only'     test_dry_run_read_only_enumeration
+t 'a non-unix or unresolvable Docker context disables reuse' test_unresolvable_docker_context_disables_reuse
+t 'volume inspect keeps an empty field'                 test_volume_inspect_empty_field_preserved
+t 'repo discovery failure reports repos failed'         test_repo_discovery_failure_marks_repos_failed
+t 'checksums are hashed in bounded batches'             test_checksums_hash_in_bounded_batches
+t 'plain retiring-like dir survives retirement retry'  test_plain_retiring_like_dir_survives_while_retirement_retried
+t 'reserved retiring label is rejected; daily label prunes' test_label_retiring_namespace_rejected_and_daily_prunes
+t 'post-write setup failure exits 3'                    test_post_write_setup_failure_exits_3
+t 'archive index platforms override the probe key'      test_archive_platform_inventory_keys_name
 
 printf '\n%s passed, %s failed\n\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]] || exit 1
